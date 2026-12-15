@@ -501,7 +501,7 @@ fn scan_at_depth(
     ) else {
         #[cfg(unix)]
         if list_arguments::escape_active() {
-            list_arguments::recover_unknown_heads(
+            list_arguments::recover_unreadable_arguments(
                 root,
                 source,
                 &command_nodes,

@@ -89,10 +89,11 @@ pub(in crate::bash_permissions) fn collect_resolved_escape_path(path: std::path:
     });
 }
 
-/// A computed command name can make the permission scan unreadable without
-/// changing its argument words. Use the parsed argv and resolve relative paths
-/// only where the directory walker knows the working folder.
-pub(super) fn recover_unknown_heads<'tree>(
+/// A computed command name or an unsupported option can make the permission
+/// scan unreadable without hiding the other argument words. Use only checked
+/// word boundaries, and resolve relative paths only where the directory walker
+/// knows the working folder.
+pub(super) fn recover_unreadable_arguments<'tree>(
     root: Node<'tree>,
     source: &str,
     commands: &[Node<'tree>],
@@ -104,17 +105,13 @@ pub(super) fn recover_unknown_heads<'tree>(
         node.child_by_field_name("name")
             .and_then(|head| decode_literal_word(super::node_text(source, head)))
     };
-    let unknown: Vec<_> = commands
-        .iter()
-        .copied()
-        .filter(|&node| head(node).is_none())
-        .collect();
-    if unknown.is_empty() {
+    if commands.is_empty() {
         return;
     }
+    let functions = function_scope::definitions(root, source);
+    let is_function = |head: &str| functions.iter().any(|(name, _)| *name == head);
     let mut bases = std::collections::HashMap::new();
     if let Some(cwd) = cwd {
-        let functions = function_scope::definitions(root, source);
         super::walk_shell_commands_with_effects(
             source,
             cwd,
@@ -123,10 +120,13 @@ pub(super) fn recover_unknown_heads<'tree>(
                 head(node).is_none_or(|head| {
                     matches!(head.as_str(), "builtin" | "command" | "trap" | "enable")
                         || (cdpath && matches!(head.as_str(), "cd" | "pushd"))
-                        || functions.iter().any(|(name, _)| *name == head)
+                        || is_function(&head)
                 })
             },
             &mut |node, cwd| {
+                if node.kind() != "command" {
+                    return;
+                }
                 bases
                     .entry(node.byte_range())
                     .and_modify(|previous| {
@@ -138,7 +138,12 @@ pub(super) fn recover_unknown_heads<'tree>(
             },
         );
     }
-    for node in unknown {
+    for &node in commands {
+        if head(node)
+            .is_some_and(|head| super::CWD_COMMANDS.contains(&head.as_str()) && !is_function(&head))
+        {
+            continue;
+        }
         if let Some(args) = redirect_args::arguments(node, source) {
             collect(
                 args.into_iter()
