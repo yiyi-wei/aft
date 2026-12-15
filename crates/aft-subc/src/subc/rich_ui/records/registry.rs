@@ -28,7 +28,7 @@ impl Build<'_> {
             }
             None
         } else {
-            Some(json!({}))
+            (self.detail_limit >= 2).then(|| json!({}))
         }
     }
 }

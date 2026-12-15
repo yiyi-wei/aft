@@ -392,78 +392,84 @@ mod program_approvals {
         );
     }
 
-    #[tokio::test]
-    async fn rich_ui_consent_denial_changes_test_records_not_shipped_edit() {
-        use crate::subc::rich_ui::display::{test_record_pin, with_test_resolver, RoutedTestSink};
-        use cortexkit_role_tool_display::DisplayKind;
-        use subc_protocol::tool_call::{CallOrigin, ToolCallRequest};
+    #[cfg(test)]
+    mod rich_ui_records {
+        use super::*;
 
-        let _lock = CONSENT_TEST_LOCK.lock().await;
-        let f = fixture(FakeCingulate::up());
-        let controlled = Controlled::install(f.fake.clone());
-        let run = program(&f, false, "run:denied-records");
-        let path = f.dir.path().join("elsewhere.txt");
-        let edit_pin = super::super::tool_views::SHIPPED
-            .keys()
-            .find(|pin| pin.starts_with("tp1:edit:"))
-            .unwrap()
-            .clone();
-        let edit_dispatch = |request: RawRequest, ctx: &AppContext| {
-            crate::commands::edit_match::handle_edit_match(&request, ctx)
-        };
-
-        for (index, (tool, arguments, dispatch, pin, expected_reason)) in [
-            (
-                "read",
-                json!({"filePath":path}),
-                read_dispatch as DispatchFn,
-                test_record_pin("read"),
-                "consent",
-            ),
-            (
-                "edit",
-                json!({"path":path,"edits":[{"oldText":"unheld","newText":"edited"}]}),
-                edit_dispatch as DispatchFn,
-                edit_pin,
-                "access_declined",
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let corr = 9070 + index as u64;
-            let call_key = format!("program-{corr}");
-            let key = tool_provider::LedgerEdge::key(&run, &call_key);
-            let mut call = ToolCallRequest::new(tool, arguments.clone());
-            call.call_key = Some(call_key);
-            call.origin = Some(
-                CallOrigin::new(
-                    subc_protocol::Principal::Reserved {
-                        module_id: "thalamus-harness".into(),
-                    },
-                    format!("denied-display-{corr}"),
-                )
-                .with_schema_pin(pin),
-            );
-            let mut display = if tool == "read" {
-                with_test_resolver(|| RoutedTestSink::capture(&key, &run, &call))
-            } else {
-                RoutedTestSink::capture(&key, &run, &call)
+        #[tokio::test]
+        async fn consent_denial_changes_test_records_not_shipped_edit() {
+            use crate::subc::rich_ui::display::{
+                test_record_pin, with_test_resolver, RoutedTestSink,
             };
-            let mut replies = f.send_tool(&run, tool, arguments, corr, dispatch).await;
-            held(&mut replies).await;
-            let record = display.next_summary(DisplayKind::Record).await;
-            assert_eq!(record["outcome"], "held");
-            assert_eq!(record["reason"], "consent");
-            controlled.answer(&controlled.request(index).await, "deny");
-            let result = late(&f, &run, corr).await;
-            assert_eq!(result["errorCode"], "access_declined");
-            let completion = display.next_summary(DisplayKind::Completion).await;
-            assert_eq!(completion["outcome"], "error");
-            assert_eq!(completion["reason"], expected_reason);
+            use cortexkit_role_tool_display::DisplayKind;
+            use subc_protocol::tool_call::{CallOrigin, ToolCallRequest};
+
+            let _lock = CONSENT_TEST_LOCK.lock().await;
+            let f = fixture(FakeCingulate::up());
+            let controlled = Controlled::install(f.fake.clone());
+            let run = program(&f, false, "run:denied-records");
+            let path = f.dir.path().join("elsewhere.txt");
+            let edit_pin = crate::subc::tool_views::SHIPPED
+                .keys()
+                .find(|pin| pin.starts_with("tp1:edit:"))
+                .unwrap()
+                .clone();
+            let edit_dispatch = |request: RawRequest, ctx: &AppContext| {
+                crate::commands::edit_match::handle_edit_match(&request, ctx)
+            };
+
+            for (index, (tool, arguments, dispatch, pin, expected_reason)) in [
+                (
+                    "read",
+                    json!({"filePath":path}),
+                    read_dispatch as DispatchFn,
+                    test_record_pin("read"),
+                    "consent",
+                ),
+                (
+                    "edit",
+                    json!({"path":path,"edits":[{"oldText":"unheld","newText":"edited"}]}),
+                    edit_dispatch as DispatchFn,
+                    edit_pin,
+                    "access_declined",
+                ),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let corr = 9070 + index as u64;
+                let call_key = format!("program-{corr}");
+                let key = tool_provider::LedgerEdge::key(&run, &call_key);
+                let mut call = ToolCallRequest::new(tool, arguments.clone());
+                call.call_key = Some(call_key);
+                call.origin = Some(
+                    CallOrigin::new(
+                        subc_protocol::Principal::Reserved {
+                            module_id: "thalamus-harness".into(),
+                        },
+                        format!("denied-display-{corr}"),
+                    )
+                    .with_schema_pin(pin),
+                );
+                let mut display = if tool == "read" {
+                    with_test_resolver(|| RoutedTestSink::capture(&key, &run, &call))
+                } else {
+                    RoutedTestSink::capture(&key, &run, &call)
+                };
+                let mut replies = f.send_tool(&run, tool, arguments, corr, dispatch).await;
+                held(&mut replies).await;
+                let record = display.next_summary(DisplayKind::Record).await;
+                assert_eq!(record["outcome"], "held");
+                assert_eq!(record["reason"], "consent");
+                controlled.answer(&controlled.request(index).await, "deny");
+                let result = late(&f, &run, corr).await;
+                assert_eq!(result["errorCode"], "access_declined");
+                let completion = display.next_summary(DisplayKind::Completion).await;
+                assert_eq!(completion["outcome"], "error");
+                assert_eq!(completion["reason"], expected_reason);
+            }
         }
     }
-
     #[tokio::test]
     async fn head_program_budget_is_shared_across_calls_but_not_runs() {
         let _lock = CONSENT_TEST_LOCK.lock().await;
