@@ -294,7 +294,7 @@ mod tests {
             writes.push(write);
         }
         for (kind, body) in &writes {
-            validate(*kind, body);
+            validate(kind.clone(), body);
             assert!(!body
                 .to_string()
                 .contains(&root.as_path().display().to_string()));
