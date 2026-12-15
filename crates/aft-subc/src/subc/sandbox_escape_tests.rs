@@ -1364,10 +1364,10 @@ async fn sandbox_escape_checks_literal_powershell_arguments_before_the_card() {
             .env("PATH", path)
             .output()
             .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success(),
-            "{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
+            output.status.success() && stdout.contains("1 passed; 0 failed"),
+            "{stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
         return;
@@ -1426,13 +1426,13 @@ async fn sandbox_escape_checks_literal_powershell_arguments_before_the_card() {
 
 /// A classic head with no shell-permission responder drops the scanner's
 /// plain per-command ask before it files the sandbox escape card, so the
-/// read-deny check of the trees a recursive command reads is the only check
-/// left. A quoted recursive flag, and links that a recursive copy or reader
-/// follows into a read-denied folder, are refused before any card. A
-/// recursive read the scanner can't place keeps an ask, which also stops
-/// the call before a card. zip's option grammar decides whether it reads
-/// names from elsewhere: `-@` and `-x @list` keep an ask, an `@` in an
-/// option value or a file after `--` doesn't.
+/// read-deny check of the trees a recursive command reads still runs. A
+/// quoted recursive flag, and links that a recursive copy or reader follows
+/// into a read-denied folder, are refused before any card. A literal protected
+/// operand is refused even when the flag is unreadable. Without such an
+/// operand, an unreadable recursive read keeps its ask. zip's option grammar
+/// decides whether it reads names from elsewhere: `-@` and `-x @list` keep an
+/// ask, an `@` in an option value or a file after `--` doesn't.
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the_card() {
@@ -1475,6 +1475,14 @@ async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the
             "zip-pattern-walk",
             format!("zip -R '{public}/out.zip' '*.txt'"),
         ),
+        (
+            "expanded-flag-with-protected-operand",
+            format!("grep \"$FLAG\" pattern '{private}'"),
+        ),
+        (
+            "unknown-option-with-protected-operand",
+            format!("grep --frobnicate -r pattern '{private}'"),
+        ),
     ] {
         let refused = head_bash_reply(&f, &identity, id, arguments(command)).await;
         let response = refused.response_for_test();
@@ -1486,11 +1494,11 @@ async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the
     for (id, command) in [
         (
             "expanded-flag",
-            format!("grep \"$FLAG\" pattern '{private}'"),
+            format!("grep \"$FLAG\" pattern '{public}'"),
         ),
         (
             "unknown-option",
-            format!("grep --frobnicate -r pattern '{private}'"),
+            format!("grep --frobnicate -r pattern '{public}'"),
         ),
         ("files-from", format!("tar -T list -cf '{archive}'")),
         // zip reads the names to archive from standard input, or its

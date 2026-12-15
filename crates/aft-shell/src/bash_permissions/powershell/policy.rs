@@ -28,6 +28,11 @@ pub(in crate::bash_permissions) fn permission_asks(
     let Ok((commands, has_unreadable_effects)) = scan_with_effects(source) else {
         return vec![parse_failed_ask(true)];
     };
+    #[cfg(unix)]
+    if crate::bash_permissions::scan::list_arguments::escape_active() {
+        super::escape_arguments::collect(commands, cwd, legacy, has_unreadable_effects);
+        return Vec::new();
+    }
     if has_unreadable_effects {
         return vec![parse_failed_ask(true)];
     }

@@ -1,7 +1,9 @@
 use std::cell::RefCell;
 
+use super::super::{function_scope, heredoc_args::HeredocArgs, redirect_args};
 use super::{AccessGrant, AccessOperation, GrantKind, Path, PermissionAsk};
 use crate::bash_parse::decode_literal_word;
+use tree_sitter::Node;
 
 #[derive(Default)]
 struct Capture {
@@ -67,7 +69,11 @@ pub(super) fn active() -> bool {
     CAPTURE.with_borrow(Option::is_some)
 }
 
-pub(super) fn collect(args: &[String], cwd: Option<&Path>) {
+pub(in crate::bash_permissions) fn escape_active() -> bool {
+    CAPTURE.with_borrow(|state| state.as_ref().is_some_and(|state| state.protected_only))
+}
+
+pub(super) fn collect<'a>(args: impl IntoIterator<Item = &'a str>, cwd: Option<&Path>) {
     CAPTURE.with_borrow_mut(|state| {
         if let Some(state) = state {
             state.collect(args, cwd);
@@ -75,8 +81,77 @@ pub(super) fn collect(args: &[String], cwd: Option<&Path>) {
     });
 }
 
+pub(in crate::bash_permissions) fn collect_resolved_escape_path(path: std::path::PathBuf) {
+    CAPTURE.with_borrow_mut(|state| {
+        if let Some(state) = state.as_mut().filter(|state| state.protected_only) {
+            state.push(path, false);
+        }
+    });
+}
+
+/// A computed command name can make the permission scan unreadable without
+/// changing its argument words. Use the parsed argv and resolve relative paths
+/// only where the directory walker knows the working folder.
+pub(super) fn recover_unknown_heads<'tree>(
+    root: Node<'tree>,
+    source: &str,
+    commands: &[Node<'tree>],
+    heredoc_args: &HeredocArgs<'tree>,
+    cwd: Option<&Path>,
+    cdpath: bool,
+) {
+    let head = |node: Node<'_>| {
+        node.child_by_field_name("name")
+            .and_then(|head| decode_literal_word(super::node_text(source, head)))
+    };
+    let unknown: Vec<_> = commands
+        .iter()
+        .copied()
+        .filter(|&node| head(node).is_none())
+        .collect();
+    if unknown.is_empty() {
+        return;
+    }
+    let mut bases = std::collections::HashMap::new();
+    if let Some(cwd) = cwd {
+        let functions = function_scope::definitions(root, source);
+        super::walk_shell_commands_with_effects(
+            source,
+            cwd,
+            &Path::is_dir,
+            &|node| {
+                head(node).is_none_or(|head| {
+                    matches!(head.as_str(), "builtin" | "command" | "trap" | "enable")
+                        || (cdpath && matches!(head.as_str(), "cd" | "pushd"))
+                        || functions.iter().any(|(name, _)| *name == head)
+                })
+            },
+            &mut |node, cwd| {
+                bases
+                    .entry(node.byte_range())
+                    .and_modify(|previous| {
+                        if *previous != cwd.map(Path::to_owned) {
+                            *previous = None;
+                        }
+                    })
+                    .or_insert_with(|| cwd.map(Path::to_owned));
+            },
+        );
+    }
+    for node in unknown {
+        if let Some(args) = redirect_args::arguments(node, source) {
+            collect(
+                args.into_iter()
+                    .chain(heredoc_args.get(&node).into_iter().flatten().copied())
+                    .map(|arg| super::node_text(source, arg)),
+                bases.get(&node.byte_range()).and_then(Option::as_deref),
+            );
+        }
+    }
+}
+
 impl Capture {
-    fn collect(&mut self, args: &[String], cwd: Option<&Path>) {
+    fn collect<'a>(&mut self, args: impl IntoIterator<Item = &'a str>, cwd: Option<&Path>) {
         let mut options = true;
         for arg in args {
             let Some(word) = decode_literal_word(arg) else {
@@ -140,6 +215,10 @@ impl Capture {
             self.unknown = true;
             return;
         };
+        self.push(path, protected_only);
+    }
+
+    fn push(&mut self, path: std::path::PathBuf, protected_only: bool) {
         let kind = if path.is_dir() {
             GrantKind::Subtree
         } else {
@@ -158,7 +237,7 @@ impl Capture {
     }
 }
 
-fn option_key(key: &str) -> bool {
+pub(in crate::bash_permissions) fn option_key(key: &str) -> bool {
     let name = key
         .strip_prefix("--")
         .or_else(|| key.strip_prefix('-'))

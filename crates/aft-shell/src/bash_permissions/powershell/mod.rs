@@ -5,6 +5,8 @@ mod aliases;
 mod cmdlet_table;
 mod cmdlets;
 mod effects;
+#[cfg(unix)]
+mod escape_arguments;
 mod heads;
 mod lex;
 mod native;

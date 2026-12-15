@@ -32,7 +32,7 @@ pub fn capture_omitted_targets<T>(scan: impl FnOnce() -> T) -> (T, OmittedTarget
 }
 
 #[cfg(unix)]
-mod list_arguments;
+pub(super) mod list_arguments;
 mod operands;
 pub(super) mod recursive_operands;
 mod unreadable_paths;
@@ -52,7 +52,6 @@ pub const UNKNOWN_CWD_PERMISSION_REASON: &str =
     "Working directory is unknown; approve this exact command.";
 /// Native file commands whose path arguments are only read. A command that
 /// can modify, move or delete its arguments never gets a read exemption.
-#[cfg(any(windows, test, feature = "test-support"))]
 pub(super) const READ_ONLY_FILE_COMMANDS: &[&str] = &["cat"];
 
 /// Decides whether reading one resolved out-of-root path needs no
@@ -169,10 +168,7 @@ pub fn scan_with_cwd_for_session_and_launch_env(
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum LaunchSyntax {
     Posix(ShellSyntax),
-    #[cfg(any(windows, test, feature = "test-support"))]
-    PowerShell {
-        legacy: bool,
-    },
+    PowerShell { legacy: bool },
 }
 
 /// The grammar of the shell that runs a bash tool command, if supported.
@@ -229,7 +225,6 @@ pub(super) fn scan_in_launch_shell(
     let syntax = match syntax {
         None => return vec![parse_failed_ask(true)],
         Some(LaunchSyntax::Posix(syntax)) => syntax,
-        #[cfg(any(windows, test, feature = "test-support"))]
         Some(LaunchSyntax::PowerShell { legacy }) => {
             return super::powershell::policy::permission_asks(
                 command,
@@ -250,6 +245,24 @@ pub(super) fn scan_in_launch_shell(
         launch_names,
         cdpath,
     )
+}
+
+/// Collect protected-path candidates from explicitly selected PowerShell, not
+/// from the platform's default shell. The caller still owns its ordinary asks.
+#[cfg(unix)]
+pub fn collect_powershell_escape_arguments(command: &str, cwd: &Path) {
+    if list_arguments::escape_active() {
+        scan_in_launch_shell(
+            command,
+            cwd,
+            cwd,
+            None,
+            Some(LaunchSyntax::PowerShell { legacy: false }),
+            ExecutableNames::HOST,
+            None,
+            false,
+        );
+    }
 }
 
 #[cfg(feature = "test-support")]
@@ -486,6 +499,17 @@ fn scan_at_depth(
         launch_names,
         local_project.is_some(),
     ) else {
+        #[cfg(unix)]
+        if list_arguments::escape_active() {
+            list_arguments::recover_unknown_heads(
+                root,
+                source,
+                &command_nodes,
+                &heredoc_args,
+                scan_cwd.as_deref(),
+                cdpath,
+            );
+        }
         let mut ask = parse_failed_ask(true);
         if let Some(project_root) = local_project {
             ask.targets = unreadable_paths::Recovery {
@@ -803,6 +827,15 @@ fn scan_at_depth(
         }
 
         let Some(decoded) = readable.head(node) else {
+            #[cfg(unix)]
+            if list_arguments::escape_active() {
+                for cwd in tracked.bases() {
+                    list_arguments::collect(
+                        parts.iter().skip(1).map(|part| part.text.as_str()),
+                        cwd,
+                    );
+                }
+            }
             unreadable = true;
             tracked.forget();
             continue;
@@ -830,7 +863,7 @@ fn scan_at_depth(
         #[cfg(unix)]
         if !cwd_builtin && list_arguments::active() {
             for cwd in tracked.bases() {
-                list_arguments::collect(&tokens[1..], cwd);
+                list_arguments::collect(tokens[1..].iter().map(String::as_str), cwd);
             }
         }
         if function_call

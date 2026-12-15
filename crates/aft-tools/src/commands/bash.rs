@@ -539,7 +539,15 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                 }
             };
             let (asks, argument_targets) = if check_arguments {
-                crate::bash_permissions::scan::capture_escape_argument_targets(scan_for_escape)
+                crate::bash_permissions::scan::capture_escape_argument_targets(|| {
+                    if params.shell.is_powershell() {
+                        crate::bash_permissions::scan::collect_powershell_escape_arguments(
+                            analysis_command,
+                            analysis_workdir,
+                        );
+                    }
+                    scan_for_escape()
+                })
             } else {
                 (scan_for_escape(), Vec::new())
             };
@@ -547,6 +555,12 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                 Ok(asks) => asks,
                 Err(response) => return response,
             };
+            // A shell permission answer cannot authorize a protected path.
+            if let Err(response) =
+                ctx.check_shell_escape_argument_targets(&req.id, &argument_targets)
+            {
+                return response;
+            }
             if let Err(response) =
                 ctx.filter_bash_outside_asks(&req.id, &mut asks, local_trusted_shell)
             {
@@ -563,11 +577,6 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     &params.command,
                     asks,
                 );
-            }
-            if let Err(response) =
-                ctx.check_shell_escape_argument_targets(&req.id, &argument_targets)
-            {
-                return response;
             }
         }
         let mut overrides = params.env.clone();

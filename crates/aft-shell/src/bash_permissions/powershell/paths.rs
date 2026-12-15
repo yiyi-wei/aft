@@ -236,7 +236,7 @@ fn operands<'a>(binding: &'a Binding<'_>) -> Option<Operands<'a>> {
     Some(args)
 }
 
-fn resolve(raw: &str, word: &str, literal: bool, cwd: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn resolve(raw: &str, word: &str, literal: bool, cwd: Option<&Path>) -> Option<PathBuf> {
     let drive_absolute = word.as_bytes().get(..3).is_some_and(|p| {
         p[0].is_ascii_alphabetic() && p[1] == b':' && matches!(p[2], b'/' | b'\\')
     });
