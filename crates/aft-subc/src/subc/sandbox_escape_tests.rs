@@ -1188,6 +1188,17 @@ async fn sandbox_escape_checks_generic_arguments_before_the_card() {
     let f = fixture(FakeCingulate::up());
     let root = f.ctx.config().project_root.clone().unwrap();
     let denied = root.join("private/key");
+    let ordinary_outside = f.dir.path().join("elsewhere.txt");
+    let database = f.ctx.config().storage_dir.clone().unwrap().join("aft.db");
+    assert!(ordinary_outside.is_file());
+    assert!(database.is_file());
+    // Unquoted, so the direct route's one granted pattern covers the
+    // scanner's ask: a quoted word gets a second, unquoted pattern as well.
+    let read_outside = format!("head {}", ordinary_outside.display());
+    let read_database = format!("head {}", database.display());
+    for command in [&read_outside, &read_database] {
+        assert!(!command[5..].contains(|c: char| c.is_whitespace() || "'\"$\\".contains(c)));
+    }
     std::fs::create_dir(root.join("private")).unwrap();
     std::fs::create_dir(root.join("src")).unwrap();
     std::fs::write(&denied, "fixture").unwrap();
@@ -1200,22 +1211,29 @@ async fn sandbox_escape_checks_generic_arguments_before_the_card() {
     let mut mismatches = Vec::new();
     for (route, identity) in [("broca", broca_head(&f)), ("direct", head_with_host(&f))] {
         for mode in [OutsideProject::Ask, OutsideProject::Refuse] {
-            f.ctx.update_config(|cfg| cfg.file_access.outside_project = mode);
+            f.ctx
+                .update_config(|cfg| cfg.file_access.outside_project = mode);
             for (command, expected) in [
                 ("rg pattern private", "path_access_denied"),
                 ("head -c 100 private/key", "path_access_denied"),
                 ("sort --files0-from=private/key", "path_access_denied"),
                 ("tail -n1 ./private/key", "path_access_denied"),
                 ("tree private", "path_access_denied"),
+                (&read_database, "path_access_denied"),
+                (&read_outside, "sandbox_escape_declined"),
                 ("rg TODO src", "sandbox_escape_declined"),
                 ("head README.md", "sandbox_escape_declined"),
                 (r#"head "$F""#, "sandbox_escape_declined"),
             ] {
                 let index = f.fake.calls("consent.request").len();
-                let arguments = json!({
+                let mut arguments = json!({
                     "command": command,
                     "escape_sandbox": "Check the sandbox escape policy.",
                 });
+                if route == "direct" {
+                    // This route's host already approved the scanner's exact command pattern.
+                    arguments["permissions_granted"] = json!([command]);
+                }
                 let id = CORR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let mut completed = {
                     let _route = crate::access_policy::ask_route_guard(Some(
@@ -2590,14 +2608,13 @@ async fn sandbox_escape_off_level_refuses_without_running_or_filing() {
 
 #[cfg(target_os = "macos")]
 #[tokio::test]
-async fn sandbox_escape_run_once_reads_a_blocked_path_at_off() {
+async fn sandbox_escape_head_cannot_approve_a_named_protected_read() {
     let _lock = CONSENT_TEST_LOCK.lock().await;
     let f = fixture(FakeCingulate::up());
     let identity = head(&f);
     let root = f.ctx.config().project_root.clone().unwrap();
     let blocked = f.dir.path().join("blocked.txt");
     let marker = root.join("escaped-marker");
-    let count = root.join("escaped-count");
     std::fs::write(&blocked, "blocked-fixture").unwrap();
     f.ctx.update_config(|config| {
         config.sandbox.profile.head = SandboxMode::Strict;
@@ -2623,64 +2640,20 @@ async fn sandbox_escape_run_once_reads_a_blocked_path_at_off() {
     assert_eq!(denied.info.status, crate::protocol::BgTaskStatus::Failed);
     assert!(!denied_marker.exists());
 
-    let command = format!(
-        "/bin/cat {} > {} && printf x >> {}",
-        blocked.display(),
-        marker.display(),
-        count.display()
-    );
     let arguments = json!({
-        "command": command,
+        "command": format!("/bin/cat {} > {}", blocked.display(), marker.display()),
         "escape_sandbox": "Read the blocked fixture once.",
         "background": true,
     });
-    let first = actual_bash(
-        bash_request(&identity, "approved-off-read", arguments.clone()),
+    let response = actual_bash(
+        bash_request(&identity, "protected-escape-read", arguments),
         &identity,
         &f.ctx,
     );
-    assert_eq!(
-        first.data["code"],
-        aft_engine::sandbox_spawn::sandbox_escape::REQUIRED_CODE
-    );
-    let call = held_call(&f, &identity, arguments.clone());
-    let fake = f.fake.clone();
-    let principal_identity = identity.clone();
-    let ctx = f.ctx.clone();
-    let running = tokio::spawn(async move {
-        run_with_consent(call, (first, String::new()), move |_route, grants| {
-            let mut params = arguments.clone();
-            params["permissions_granted"] = json!(grants);
-            let response = actual_bash(
-                bash_request(&principal_identity, "approved-off-read-rerun", params),
-                &principal_identity,
-                &ctx,
-            );
-            async move { Some((response, String::new())) }
-        })
-        .await
-    });
-    let request = wait_for_request(&fake).await;
-    assert_eq!(request["sandbox_escape"]["command"], command);
-    fake.answer(
-        request["sandbox_escape"]["call_key"].as_str().unwrap(),
-        answer(&request, "answered", Some("run_once")),
-    );
-    let response = tokio::time::timeout(Duration::from_secs(30), running)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap()
-        .0;
-    assert!(response.success, "{response:?}");
-    let terminal = wait_task(&f, &identity, &response).await;
-    assert_eq!(terminal.exit_code, Some(0), "{terminal:?}");
-    assert_eq!(std::fs::read_to_string(marker).unwrap(), "blocked-fixture");
-    assert_eq!(std::fs::read_to_string(count).unwrap(), "x");
-    assert_eq!(
-        fake.calls("consent.report_execution"),
-        [json!({"elicitation_id":"el_1", "execution":"executed"})]
-    );
+    assert_eq!(response.data["code"], "path_access_denied", "{response:?}");
+    assert!(response.data.get("sandbox_escape").is_none());
+    assert!(f.fake.calls("consent.request").is_empty());
+    assert!(!marker.exists());
 }
 
 #[cfg(windows)]
