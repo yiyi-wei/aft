@@ -275,12 +275,22 @@ mod tests {
             session: &str,
             limit: u64,
         ) -> (Response, Value, Option<Value>) {
+            self.capture_with_observation_only(args, session, limit, true)
+        }
+
+        fn capture_with_observation_only(
+            &self,
+            args: Value,
+            session: &str,
+            limit: u64,
+            observation_only: bool,
+        ) -> (Response, Value, Option<Value>) {
             use super::super::super::{display, outbox};
             display::with_detail_byte_limit_for_test(limit, || {
                 let slot = aft_tools::capture::Slot::new(display::detail_byte_limit() as usize);
                 let response = {
                     let _guard = aft_tools::capture::enter(Some(slot.clone()));
-                    self.status(args.clone(), session, true)
+                    self.status(args.clone(), session, observation_only)
                 };
                 let facts = slot.take();
                 assert_eq!(facts.is_some(), response.success, "{response:?}");
@@ -439,6 +449,37 @@ mod tests {
             "exitCode":13, "startedAtMs":STARTED, "finishedAtMs":FINISHED, "description":"Compile fixture"})
         );
         assert_eq!(detail.unwrap(), json!({"command":"printf sample"}));
+    }
+
+    #[test]
+    fn bash_status_cross_session_fallback_omits_command_and_description() {
+        let fixture = Fixture::new();
+        let layout = fixture.seed(BgMode::Pipes, false);
+        fixture.change(&layout, |task| {
+            task.shell_call = Some(description("Compile fixture"));
+        });
+        let arguments = json!({"task_id":TASK});
+        let (response, mut own_record, own_detail) =
+            fixture.capture_with_observation_only(arguments.clone(), SESSION, LIMIT, false);
+        assert!(response.success, "{response:?}");
+        assert_eq!(own_record["description"], "Compile fixture");
+        assert_eq!(own_detail, Some(json!({"command":"printf sample"})));
+
+        let other_session = "not-the-owner";
+        let baseline = {
+            let _guard = aft_tools::capture::enter(None);
+            fixture.status(arguments.clone(), other_session, false)
+        };
+        let (response, record, detail) =
+            fixture.capture_with_observation_only(arguments, other_session, LIMIT, false);
+        assert!(response.success, "{response:?}");
+        assert_eq!(response.data["command"], "printf sample");
+        assert_eq!(
+            Fixture::encoded(response, true),
+            Fixture::encoded(baseline, true)
+        );
+        own_record.as_object_mut().unwrap().remove("description");
+        assert_eq!((record, detail), (own_record, Some(json!({}))));
     }
 
     #[test]
