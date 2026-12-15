@@ -403,7 +403,7 @@ mod tests {
             };
 
             sink();
-            let args = json!({"query":"sliceNe[e]dle", "path":root.join("src")});
+            let args = json!({"query":"sliceNe[e-f]dle", "path":root.join("src")});
             let (golden, _) = run("aft_search", "off", args.clone(), false);
             let (qualified_reply, qualified) = run("aft_search", "on", args.clone(), true);
             let (alias_reply, alias) = run("search", "on", args, true);
@@ -416,7 +416,7 @@ mod tests {
             assert_eq!(qualified, alias);
             assert_eq!(
                 qualified[0],
-                json!({"outcome":"success","query":"sliceNe[e]dle","folder":"src",
+                json!({"outcome":"success","query":"sliceNe[e-f]dle","folder":"src",
                 "shownResults":1,"shownFiles":1,"coverage":"complete","totalResults":1,"totalFiles":1})
             );
             assert_eq!(qualified[1]["files"][0]["path"], "src/lib.rs");
