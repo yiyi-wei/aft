@@ -1267,6 +1267,163 @@ async fn sandbox_escape_checks_generic_arguments_before_the_card() {
     assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
 }
 
+#[cfg(unix)]
+fn escape_argument_fixture() -> Fixture {
+    let f = fixture(FakeCingulate::up());
+    let root = f.ctx.config().project_root.clone().unwrap();
+    std::fs::create_dir(root.join("private")).unwrap();
+    let denied = root.join("private/key");
+    std::fs::write(&denied, "fixture").unwrap();
+    std::fs::write(root.join("README.md"), "fixture").unwrap();
+    f.ctx.update_config(|cfg| {
+        cfg.sandbox.profile.head = SandboxMode::Credentials;
+        cfg.sandbox.read_deny = vec![denied];
+    });
+    f
+}
+
+#[cfg(unix)]
+fn escape_preflight_reply(f: &Fixture, no_responder: bool, arguments: Value) -> Response {
+    let identity = if no_responder {
+        broca_head(f)
+    } else {
+        head_with_host(f)
+    };
+    let _route = crate::access_policy::ask_route_guard(Some(access_grants::ask_route_for_call(
+        &identity, "bash", &arguments,
+    )));
+    let id = CORR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    crate::bash_permissions::with_no_shell_permission_responder(no_responder, || {
+        actual_bash(
+            bash_request(&identity, &format!("argument-preflight-{id}"), arguments),
+            &identity,
+            &f.ctx,
+        )
+    })
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_checks_literal_arguments_of_unreadable_bash_heads() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = escape_argument_fixture();
+    let root = &broca_head(&f).project_root;
+    let variable_head = format!(r#""$PROGRAM" '{}'/private/key"#, root.display());
+    let mut mismatches = Vec::new();
+    for no_responder in [false, true] {
+        for bash_permissions in [false, true] {
+            f.ctx
+                .update_config(|cfg| cfg.bash_permissions = bash_permissions);
+            for command in [
+                variable_head.as_str(),
+                "$(which head) private/key",
+                "${P:-head} private/key",
+                r#""$PROGRAM" private"#,
+            ] {
+                let reply = escape_preflight_reply(
+                    &f,
+                    no_responder,
+                    json!({
+                        "command": command,
+                        "env": {"PROGRAM": "head"},
+                        "escape_sandbox": "Check the sandbox escape policy.",
+                    }),
+                );
+                if reply.data["code"] != "path_access_denied" {
+                    mismatches.push(format!(
+                        "no_responder={no_responder}, bash_permissions={bash_permissions}, {command}: {reply:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_checks_literal_powershell_arguments_before_the_card() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    // The test only reaches preflight; it needs a discoverable pwsh, not a
+    // PowerShell installation. Set PATH only in the isolated test process.
+    const CHILD: &str = "AFT_TEST_POWERSHELL_ESCAPE_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let bin = tempfile::tempdir().unwrap();
+        let pwsh = bin.path().join("pwsh");
+        std::fs::write(&pwsh, "#!/bin/sh\nexit 91\n").unwrap();
+        std::fs::set_permissions(&pwsh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let path = std::env::join_paths(
+            std::iter::once(bin.path().to_path_buf()).chain(std::env::split_paths(&path)),
+        )
+        .unwrap();
+        let output = Command::new(std::env::current_exe().unwrap())
+            .arg("sandbox_escape_checks_literal_powershell_arguments_before_the_card")
+            .env(CHILD, "1")
+            .env("PATH", path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = escape_argument_fixture();
+    let root = &broca_head(&f).project_root;
+    let absolute = format!("Get-Content '{}/private/key'", root.display());
+    let mut mismatches = Vec::new();
+    for no_responder in [false, true] {
+        for (command, expected) in [
+            (absolute.as_str(), "path_access_denied"),
+            ("Get-ChildItem private", "path_access_denied"),
+            (
+                "Get-Content -Path private/key,$env:OTHER",
+                "path_access_denied",
+            ),
+            ("& $env:PROGRAM private/key", "path_access_denied"),
+            (
+                "Get-Content $env:FILE",
+                if no_responder {
+                    "permission_required"
+                } else {
+                    "sandbox_escape_required"
+                },
+            ),
+            (
+                "Get-Content README.md",
+                if no_responder {
+                    "permission_required"
+                } else {
+                    "sandbox_escape_required"
+                },
+            ),
+        ] {
+            let reply = escape_preflight_reply(
+                &f,
+                no_responder,
+                json!({
+                    "command": command,
+                    "shell": "powershell",
+                    "permissions_granted": [command],
+                    "escape_sandbox": "Check the sandbox escape policy.",
+                }),
+            );
+            if reply.data["code"] != expected {
+                mismatches.push(format!(
+                    "no_responder={no_responder}, {command}: expected {expected}, got {reply:?}"
+                ));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 /// A classic head with no shell-permission responder drops the scanner's
 /// plain per-command ask before it files the sandbox escape card, so the
 /// read-deny check of the trees a recursive command reads is the only check
