@@ -260,7 +260,7 @@ mod tests {
                 ctx.hashline_bindings()
                     .register(
                         path,
-                        crate::protocol::DEFAULT_SESSION_ID.into(),
+                        crate::protocol::DEFAULT_SESSION_ID,
                         crate::hashline::integration::RegistrationRequest {
                             configured_enabled: true,
                             edit_slot_survives: true,

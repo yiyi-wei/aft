@@ -546,7 +546,13 @@ mod tests {
             .lock()
             .unwrap()
             .insert(db.clone(), Arc::new(engine));
-        let req = serde_json::from_value(json!({"id":"issue-record", "command":"read", "params":{"file":"issue://fixture/project/42"}})).unwrap();
+        let req = RawRequest {
+            id: "issue-record".into(),
+            command: "read".into(),
+            params: json!({"file":"issue://fixture/project/42"}),
+            lsp_hints: None,
+            session_id: None,
+        };
         let slot = capture::Slot::new(1024);
         let _guard = capture::enter(Some(slot.clone()));
         let response = super::super::handle_read(&req, &ctx);
