@@ -356,20 +356,23 @@ fn register_in(
     }
 }
 
-pub(crate) struct Guard {
-    previous: Option<Arc<Mutex<Capture>>>,
-    #[cfg(test)]
-    _tool_facts: aft_tools::capture::Guard,
-}
+struct Guard(Option<Arc<Mutex<Capture>>>);
+
 impl Drop for Guard {
     fn drop(&mut self) {
         ACTIVE.with(|slot| {
-            slot.replace(self.previous.take());
+            slot.replace(self.0.take());
         });
     }
 }
 
-pub(crate) fn enter(key_value: Option<&crate::db::call_ledger::Key>) -> Guard {
+pub(crate) struct ActiveCall {
+    _display: Guard,
+    #[cfg(test)]
+    _tool_facts: aft_tools::capture::Guard,
+}
+
+pub(crate) fn enter(key_value: Option<&crate::db::call_ledger::Key>) -> ActiveCall {
     crate::subc::lower_hooks::register();
     let capture = key_value.and_then(|key_value| CALLS.lock().ok()?.get(&key(key_value)).cloned());
     #[cfg(test)]
@@ -384,8 +387,8 @@ pub(crate) fn enter(key_value: Option<&crate::db::call_ledger::Key>) -> Guard {
             }
         }
     }
-    Guard {
-        previous: ACTIVE.with(|slot| slot.replace(capture)),
+    ActiveCall {
+        _display: Guard(ACTIVE.with(|slot| slot.replace(capture))),
         #[cfg(test)]
         _tool_facts: aft_tools::capture::enter(facts),
     }
