@@ -377,7 +377,17 @@ mod tests {
             ("b.txt", "needle middle\n"),
             ("c.txt", "last needle\n"),
         ] {
-            std::fs::write(root.as_path().join(path), text).unwrap();
+            let path = root.as_path().join(path);
+            std::fs::write(&path, text).unwrap();
+            // Grep orders files by modification time, then by path. Equal
+            // times keep the expected path order when the writes straddle a
+            // clock tick.
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000))
+                .unwrap();
         }
         let (_, writes) = run(exchange(
             &root,
