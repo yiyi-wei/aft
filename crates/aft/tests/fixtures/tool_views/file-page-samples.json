@@ -680,6 +680,7 @@
               ]
             }
           ],
+          "hunkIndex": 0,
           "path": "src/second.txt"
         }
       ]
@@ -795,6 +796,7 @@
               ]
             }
           ],
+          "hunkIndex": 0,
           "path": "src/second.txt"
         }
       ]

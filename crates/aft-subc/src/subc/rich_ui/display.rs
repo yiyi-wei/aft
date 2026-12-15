@@ -96,7 +96,7 @@ pub(crate) struct Capture {
     finished: bool,
     files: Vec<FileChange>,
     page_failure: Option<&'static str>,
-    patch_misses: HashMap<usize, Value>,
+    patch_misses: HashMap<usize, PatchMissDiagnostic>,
     patch_miss_bytes: usize,
     file_snapshot: Option<(Value, Option<Value>)>,
     bash: Option<BashBodies>,
@@ -108,6 +108,11 @@ pub(crate) struct Capture {
     // shows a reply was produced for a deferred call and no completion was
     // attempted yet, so the completion is written exactly once.
     completion_claimed: bool,
+}
+
+struct PatchMissDiagnostic {
+    hunk_index: usize,
+    body: Value,
 }
 
 #[derive(Clone)]
@@ -641,6 +646,7 @@ pub(crate) fn file_page_failure(failure: crate::commands::FilePageFailure<'_>) {
             FilePageFailure::PatchMiss {
                 path,
                 failure_index,
+                hunk_index,
                 miss,
             } if patch && relative(&capture.root, path).is_some() => {
                 let mut diagnostic = edit_hunks::patch_miss(miss);
@@ -653,7 +659,13 @@ pub(crate) fn file_page_failure(failure: crate::commands::FilePageFailure<'_>) {
                 } else {
                     capture.patch_miss_bytes += bytes;
                 }
-                capture.patch_misses.insert(failure_index, diagnostic);
+                capture.patch_misses.insert(
+                    failure_index,
+                    PatchMissDiagnostic {
+                        hunk_index,
+                        body: diagnostic,
+                    },
+                );
             }
             _ => {}
         }
@@ -1733,7 +1745,7 @@ fn attach_patch_failures(
     capture: &Capture,
     detail: &mut Option<Value>,
     data: &Value,
-    mut misses: HashMap<usize, Value>,
+    mut misses: HashMap<usize, PatchMissDiagnostic>,
 ) {
     let Some(failures) = data["failures"]
         .as_array()
@@ -1763,7 +1775,16 @@ fn attach_patch_failures(
                     .unwrap_or(attempted),
             );
             let path = path?;
-            let mut item = misses.remove(&index).unwrap_or_else(|| json!({}));
+            let mut item = if let Some(PatchMissDiagnostic {
+                hunk_index,
+                mut body,
+            }) = misses.remove(&index)
+            {
+                body["hunkIndex"] = json!(hunk_index);
+                body
+            } else {
+                json!({})
+            };
             item["path"] = json!(path);
             Some(item)
         })
