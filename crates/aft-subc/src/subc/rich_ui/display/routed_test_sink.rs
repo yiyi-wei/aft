@@ -35,6 +35,12 @@ impl RoutedTestSink {
         route: &crate::subc::RouteIdentity,
         call: &subc_protocol::tool_call::ToolCallRequest,
     ) -> Self {
+        let sink = Self::observe(ledger_key);
+        register(ledger_key, route, call);
+        sink
+    }
+
+    pub(in crate::subc) fn observe(ledger_key: &crate::db::call_ledger::Key) -> Self {
         let capture_key = key(ledger_key);
         let (sink, writes) = mpsc::unbounded_channel();
         assert!(SINKS
@@ -42,11 +48,14 @@ impl RoutedTestSink {
             .unwrap()
             .insert(capture_key.clone(), sink)
             .is_none());
-        register(ledger_key, route, call);
         Self {
             capture_key,
             writes,
         }
+    }
+
+    pub(in crate::subc) fn try_next_write(&mut self) -> Option<Snapshot> {
+        self.writes.try_recv().ok()
     }
 
     pub(in crate::subc) async fn next_summary(&mut self, expected: DisplayKind) -> Value {
