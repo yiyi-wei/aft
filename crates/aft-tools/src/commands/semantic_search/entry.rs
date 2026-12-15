@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "entry/capture.rs"]
+pub(crate) mod capture;
+
 #[cfg(test)]
 mod external_hook_tests;
 

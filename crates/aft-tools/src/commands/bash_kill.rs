@@ -1,4 +1,6 @@
 use crate::commands::bash_status::format_unknown_polled_task_message;
+
+pub(crate) mod capture;
 use crate::context::AppContext;
 use crate::protocol::{RawRequest, Response};
 use serde::Deserialize;

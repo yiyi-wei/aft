@@ -1,4 +1,6 @@
 use crate::bash_background::output::RUNNING_OUTPUT_PREVIEW_BYTES;
+
+pub(crate) mod capture;
 use crate::bash_background::persistence::BgMode;
 use crate::bash_background::registry::BgTaskSnapshot;
 use crate::context::AppContext;

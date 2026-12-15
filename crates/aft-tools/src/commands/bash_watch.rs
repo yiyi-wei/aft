@@ -15,6 +15,8 @@
 pub mod restart;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+
+pub(crate) mod capture;
 use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, Instant};
 

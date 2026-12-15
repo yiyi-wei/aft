@@ -5,6 +5,8 @@
 //! For symbol-based reading and call-graph annotations, use `zoom` instead.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+pub(crate) mod capture;
 use std::fs;
 use std::io::{BufRead, Cursor, ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};

@@ -1,4 +1,6 @@
 use crate::grep_executor::git_exclude::git_info_exclude_for_target;
+
+pub(crate) mod capture;
 const LINE_COUNT_BYTES: u64 = 1024 * 1024;
 const ENTRY_BUDGET: usize = 10_000;
 

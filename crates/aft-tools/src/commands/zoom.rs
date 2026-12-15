@@ -1,4 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+
+pub(crate) mod capture;
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;

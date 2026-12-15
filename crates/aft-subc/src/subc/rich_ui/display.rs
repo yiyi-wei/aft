@@ -18,11 +18,17 @@ use serde_json::{json, Value};
 use subc_protocol::Principal;
 
 pub(crate) mod bash_tail;
+#[cfg(test)]
+mod capture;
 pub(super) mod counters;
 mod diagnostics;
 mod edit_hunks;
 mod notice_pull;
 mod store;
+#[cfg(test)]
+pub(in crate::subc) use capture::{
+    test_record_pin, with_detail_byte_limit_for_test, with_test_resolver,
+};
 use counters::{count, Counter::*};
 pub(crate) use notice_pull::publish_awaited_notice;
 #[cfg(all(test, unix))]
@@ -81,6 +87,9 @@ pub(crate) struct Capture {
     processing_ms: u64,
     held_at: Option<Instant>,
     held_ms: Option<u64>,
+    consent_denied: bool,
+    #[cfg(test)]
+    test_record: Option<capture::TestRecord>,
     record_sent: bool,
     launch_admitted: bool,
     deferred_persisted: bool,
@@ -149,6 +158,10 @@ fn writer_enabled() -> bool {
 /// The most bytes a detail body may hold once published; text past it is cut.
 /// Producers can stop reading their output there.
 pub(crate) fn detail_byte_limit() -> u64 {
+    #[cfg(test)]
+    if let Some(limit) = capture::detail_byte_limit_override() {
+        return limit;
+    }
     SENDER
         .get()
         .and_then(|writer| {
@@ -216,10 +229,15 @@ fn register_in(
         }
         return;
     }
-    if !matches!(
+    #[cfg(test)]
+    let test_entry = capture::resolve_on_registration(&call.name);
+    let shipped_tool = matches!(
         call.name.as_str(),
         "bash" | "edit" | "write" | "patch" | "apply_patch"
-    ) {
+    );
+    #[cfg(test)]
+    let shipped_tool = shipped_tool || test_entry.is_some();
+    if !shipped_tool {
         count(RegisterUnsupportedTool);
         return;
     }
@@ -270,7 +288,15 @@ fn register_in(
         count(RegisterInvalidPin);
         return;
     }
-    if crate::subc::tool_views::view(&schema_pin).is_none() {
+    #[cfg(not(test))]
+    let known_view = crate::subc::tool_views::view(&schema_pin).is_some();
+    #[cfg(test)]
+    let known_view = if test_entry.is_some() {
+        schema_pin == test_record_pin(&call.name)
+    } else {
+        crate::subc::tool_views::view(&schema_pin).is_some()
+    };
+    if !known_view {
         count(RegisterUnknownView);
         return;
     }
@@ -305,6 +331,10 @@ fn register_in(
                 processing_ms: 0,
                 held_at: None,
                 held_ms: None,
+                consent_denied: false,
+                #[cfg(test)]
+                test_record: test_entry
+                    .map(|entry| capture::TestRecord::new(entry, &call.arguments)),
                 record_sent: false,
                 launch_admitted: false,
                 deferred_persisted: false,
@@ -326,11 +356,15 @@ fn register_in(
     }
 }
 
-pub(crate) struct Guard(Option<Arc<Mutex<Capture>>>);
+pub(crate) struct Guard {
+    previous: Option<Arc<Mutex<Capture>>>,
+    #[cfg(test)]
+    _tool_facts: aft_tools::capture::Guard,
+}
 impl Drop for Guard {
     fn drop(&mut self) {
         ACTIVE.with(|slot| {
-            slot.replace(self.0.take());
+            slot.replace(self.previous.take());
         });
     }
 }
@@ -338,13 +372,23 @@ impl Drop for Guard {
 pub(crate) fn enter(key_value: Option<&crate::db::call_ledger::Key>) -> Guard {
     crate::subc::lower_hooks::register();
     let capture = key_value.and_then(|key_value| CALLS.lock().ok()?.get(&key(key_value)).cloned());
+    #[cfg(test)]
+    let mut facts = None;
     if let Some(capture) = &capture {
         if let Ok(mut capture) = capture.lock() {
             capture.began.get_or_insert_with(Instant::now);
             end_person_wait(&mut capture);
+            #[cfg(test)]
+            if let Some(test_record) = &capture.test_record {
+                facts = Some(test_record.facts.clone());
+            }
         }
     }
-    Guard(ACTIVE.with(|slot| slot.replace(capture)))
+    Guard {
+        previous: ACTIVE.with(|slot| slot.replace(capture)),
+        #[cfg(test)]
+        _tool_facts: aft_tools::capture::enter(facts),
+    }
 }
 
 pub(crate) fn file(
@@ -618,11 +662,26 @@ fn emit(capture: &Capture, kind: DisplayKind, body: Value) -> bool {
 }
 
 fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bool {
-    let Some(view) = crate::subc::tool_views::view(&capture.identity.schema_pin) else {
-        count(EmitUnknownView);
-        return false;
+    #[cfg(test)]
+    let test_schema = capture
+        .test_record
+        .as_ref()
+        .map(capture::TestRecord::schema);
+    #[cfg(test)]
+    let test_schema = test_schema.as_ref();
+    #[cfg(not(test))]
+    let test_schema = None;
+    let shipped_view;
+    let schema = if let Some(schema) = test_schema {
+        schema
+    } else {
+        let Some(view) = crate::subc::tool_views::view(&capture.identity.schema_pin) else {
+            count(EmitUnknownView);
+            return false;
+        };
+        shipped_view = view;
+        &shipped_view.record_schema
     };
-    let schema = &view.record_schema;
     snapshots.retain(|(kind, body)| {
         let Some(map) = body.as_object() else {
             count(EmitNotObject);
@@ -672,6 +731,11 @@ fn emit_batch(capture: &Capture, mut snapshots: Vec<(DisplayKind, Value)>) -> bo
             count(Emitted);
         }
         return true;
+    }
+    #[cfg(test)]
+    if capture.test_record.is_some() {
+        count(EmitNoSender);
+        return false;
     }
     let Some(writer) = SENDER.get() else {
         count(EmitNoSender);
@@ -859,6 +923,11 @@ fn publish_reply(capture: &mut Capture, held: bool, error: bool, reason: Option<
                     None,
                 )
             })
+    } else if capture.uses_test_record() {
+        (
+            json!({"outcome": if error { "error" } else { "success" }}),
+            None,
+        )
     } else {
         capture.file_snapshot.clone().unwrap_or_else(|| {
             if capture.files.is_empty() {
@@ -910,6 +979,17 @@ fn publish_reply(capture: &mut Capture, held: bool, error: bool, reason: Option<
             "failed"
         });
     }
+    #[cfg(test)]
+    let detail = if let Some(test_record) = &capture.test_record {
+        test_record.build(
+            &mut body,
+            &capture.root,
+            error,
+            completion && capture.consent_denied,
+        )
+    } else {
+        detail
+    };
     let mut foreground_completion = None;
     if !capture.deferred {
         if let Some(tail) = tail {
@@ -1279,6 +1359,13 @@ fn bash_reply_persisted_in(registry: &Captures, display: &TaskDisplay) {
 }
 
 impl Capture {
+    fn uses_test_record(&self) -> bool {
+        #[cfg(test)]
+        return self.test_record.is_some();
+        #[cfg(not(test))]
+        false
+    }
+
     fn can_retire(&self) -> bool {
         if self.deferred {
             // A terminal result seen before the launch record stays in memory
@@ -1385,6 +1472,9 @@ pub(crate) fn bash_terminal(
             processing_ms: 0,
             held_at: None,
             held_ms: display.held_ms,
+            consent_denied: false,
+            #[cfg(test)]
+            test_record: None,
             record_sent: true,
             launch_admitted: true,
             deferred_persisted: true,
@@ -1567,6 +1657,18 @@ pub(crate) fn person_answered(ledger_key: &crate::db::call_ledger::Key) {
     }
 }
 
+pub(in crate::subc) fn consent_denied(ledger_key: &crate::db::call_ledger::Key) {
+    let capture = CALLS
+        .lock()
+        .ok()
+        .and_then(|calls| calls.get(&key(ledger_key)).cloned());
+    if let Some(capture) = capture {
+        if let Ok(mut capture) = capture.lock() {
+            capture.consent_denied = true;
+        }
+    }
+}
+
 pub(crate) fn handler_ready(
     ledger_key: Option<&crate::db::call_ledger::Key>,
     response: &crate::protocol::Response,
@@ -1580,7 +1682,10 @@ pub(crate) fn handler_ready(
                     .processing_ms
                     .saturating_add(began.elapsed().as_millis() as u64);
             }
-            if capture.tool != "bash" && capture.file_snapshot.is_none() {
+            if !capture.uses_test_record()
+                && capture.tool != "bash"
+                && capture.file_snapshot.is_none()
+            {
                 let (mut record, mut detail) = file_bodies(&capture, response.success);
                 let patch = matches!(capture.tool.as_str(), "patch" | "apply_patch");
                 let misses = std::mem::take(&mut capture.patch_misses);

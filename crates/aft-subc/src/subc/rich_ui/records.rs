@@ -8,6 +8,29 @@ use cortexkit_role_tool_display::{FieldKind, RecordSchema};
 use serde_json::{json, Map, Value};
 
 #[cfg(test)]
+mod aft_outline;
+#[cfg(test)]
+mod aft_search;
+#[cfg(test)]
+mod aft_zoom;
+#[cfg(test)]
+mod bash_kill;
+#[cfg(test)]
+mod bash_status;
+#[cfg(test)]
+mod bash_watch;
+#[cfg(test)]
+mod fields;
+#[cfg(test)]
+mod glob;
+#[cfg(test)]
+mod grep;
+#[cfg(test)]
+mod read;
+#[cfg(test)]
+pub(in crate::subc) mod registry;
+
+#[cfg(test)]
 pub(crate) fn bash_schema() -> RecordSchema {
     RecordSchema::new(
         "aft/bash/1",

@@ -1,0 +1,8 @@
+{
+  "slice_class": "non_ranking",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": ["harness-goldens"],
+  "slices": ["s01-records-foundation"],
+  "note": "Tests exercise the display resolver, per-call handler capture, field budgets, and consent-denial completion. The change does not affect search ranking or agent replies."
+}

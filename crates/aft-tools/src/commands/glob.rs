@@ -1,4 +1,6 @@
 use std::cmp::Reverse;
+
+pub(crate) mod capture;
 use std::collections::{BTreeMap, BinaryHeap, HashMap, HashSet};
 use std::env;
 use std::path::{Path, PathBuf};

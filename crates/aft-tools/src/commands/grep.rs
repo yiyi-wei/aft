@@ -1,4 +1,6 @@
 use std::collections::{HashMap, HashSet};
+
+pub(crate) mod capture;
 use std::path::{Path, PathBuf};
 
 use crate::context::AppContext;
