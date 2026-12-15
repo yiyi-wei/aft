@@ -180,6 +180,7 @@ pub fn handle_with_observation_only(
     };
     let mut worker_owner = None;
     let snapshot = own_snapshot
+        .map(|snapshot| (snapshot, true))
         .or_else(|| {
             // An observation-only read is restricted to the request's session;
             // ordinary reads may also resolve a delegated worker's task.
@@ -213,6 +214,7 @@ pub fn handle_with_observation_only(
                     PREVIEW_BYTES,
                 )
             }
+            .map(|snapshot| (snapshot, owner == req.session()))
         })
         .or_else(|| {
             // Standalone unstamped tasks retain their existing same-project fallback.
@@ -221,20 +223,22 @@ pub fn handle_with_observation_only(
                 && crate::access_policy::current_scope().is_none()
                 && store_unavailable.is_none()
             {
-                ctx.bash_background().status_settled(
-                    &task_id,
-                    req.session(),
-                    project_root,
-                    Some(&storage_dir),
-                    PREVIEW_BYTES,
-                )
+                ctx.bash_background()
+                    .status_settled(
+                        &task_id,
+                        req.session(),
+                        project_root,
+                        Some(&storage_dir),
+                        PREVIEW_BYTES,
+                    )
+                    .map(|snapshot| (snapshot, false))
             } else {
                 None
             }
         });
     let task_session = worker_owner.as_deref().unwrap_or(req.session());
     match snapshot {
-        Some(mut snapshot) => {
+        Some((mut snapshot, same_session)) => {
             let inputs_captured = snapshot.remote_inputs_captured;
             // The capture warning asks the caller to wait for queued or running,
             // so it is added only while the task is not terminal; a terminal
@@ -373,7 +377,7 @@ pub fn handle_with_observation_only(
                         }
                     }
                 }
-                pages.finish(&mut snapshot);
+                pages.finish(&mut snapshot, same_session);
                 let mut response = Response::success(&req.id, data);
                 if structured_output && !in_flight {
                     super::bash_orchestrate::attach_structured_output(

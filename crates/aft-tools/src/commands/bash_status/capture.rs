@@ -103,14 +103,16 @@ impl<'a> Pages<'a> {
         reply
     }
 
-    pub(super) fn finish(self, snapshot: &mut BgTaskSnapshot) {
+    pub(super) fn finish(self, snapshot: &mut BgTaskSnapshot, same_session: bool) {
         let Some(slot) = self.slot else {
             return;
         };
         let terminal = snapshot.info.status.is_terminal();
+        // A fallback can find another session's task. Record its state without
+        // copying its command or launch description unless ownership is known.
         slot.store(Facts::BashStatus(BashStatusFacts {
             task_id: snapshot.info.task_id.clone(),
-            description: snapshot.description.take(),
+            description: snapshot.description.take().filter(|_| same_session),
             state: snapshot.info.status.clone(),
             started_at: snapshot.info.started_at,
             finished_at: snapshot.finished_at.filter(|_| terminal),
@@ -119,6 +121,7 @@ impl<'a> Pages<'a> {
             command: snapshot
                 .display_command
                 .as_deref()
+                .filter(|_| same_session)
                 .map(|text| CapturedText::new(text, slot.detail_limit())),
             output: self.output,
             stderr: self.stderr,
