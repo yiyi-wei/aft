@@ -18,7 +18,6 @@ use crate::log_redact::SecretValues;
 
 /// Bytes read past the display detail's limit to finish the line that crosses it.
 const LINE_FINISH_BYTES: u64 = 1024 * 1024;
-const DISPLAY_END_BYTES: usize = 64 * 1024;
 
 #[cfg(any(test, feature = "test-support"))]
 pub const DISPLAY_LINE_FINISH_BYTES: u64 = LINE_FINISH_BYTES;
@@ -50,19 +49,50 @@ pub(crate) fn set_scan_chunk_for_test(bytes: Option<u64>) {
     SCAN_CHUNK_FOR_TEST.with(|cell| cell.set(bytes));
 }
 
-#[derive(Default)]
-pub(crate) struct DisplayStream {
-    pub start: String,
-    pub end: Option<String>,
-    pub start_unavailable: bool,
-    pub omitted_bytes: u64,
-    pub omitted_lines: u64,
-    end_capture_bytes: u64,
+/// The starts of a task's streams for a display detail that shows at most
+/// `limit` bytes of each.
+pub(crate) struct DisplayStreams {
+    pub stdout: String,
+    pub stderr: String,
+    /// Capture bytes past the cut that were never read.
+    pub unread: u64,
+}
+
+/// Read the start of each stream for the display detail. A stream that fits
+/// in `limit` plus [`LINE_FINISH_BYTES`] is read whole. A longer one is cut
+/// after the newline that ends the line crossing `limit` (or, when that line is
+/// longer than [`LINE_FINISH_BYTES`], before it), so every kept line is whole
+/// and masks as it would in the full text. The stream is read whole instead
+/// when the cut could split a credential the masker only recognizes intact: a
+/// JSON secret value still open at the cut, or any secret value with a newline
+/// (`multiline_secrets`).
+///
+/// `None` when a stream is unreadable or over the disk cap, where the
+/// whole-capture read this replaces also returned nothing.
+pub(crate) fn read_display_streams(
+    buffer: &BgBuffer,
+    mode: &BgMode,
+    limit: u64,
+    multiline_secrets: bool,
+) -> Option<DisplayStreams> {
+    let (stdout, stdout_unread) =
+        read_display_stream(buffer, StreamKind::Stdout, limit, multiline_secrets)?;
+    let (stderr, stderr_unread) = if *mode == BgMode::Pty {
+        // The pseudoterminal capture is one stream; both kinds name it.
+        (String::new(), 0)
+    } else {
+        read_display_stream(buffer, StreamKind::Stderr, limit, multiline_secrets)?
+    };
+    Some(DisplayStreams {
+        stdout,
+        stderr,
+        unread: stdout_unread.saturating_add(stderr_unread),
+    })
 }
 
 pub(crate) struct MaskedDisplay {
-    pub stdout: DisplayStream,
-    pub stderr: DisplayStream,
+    pub streams: (String, String),
+    pub unread: u64,
     pub tail: Option<serde_json::Value>,
 }
 
@@ -87,13 +117,7 @@ pub(crate) fn masked_display_streams(
         masker.is_some_and(SecretValues::has_multiline_value)
     };
     let limit = crate::bash_background::frames::bash_detail_byte_limit();
-    let stdout = read_display_stream(buffer, StreamKind::Stdout, limit, multiline_secrets)?;
-    let stderr = if metadata.mode == BgMode::Pty {
-        // The pseudoterminal capture is one stream; both kinds name it.
-        DisplayStream::default()
-    } else {
-        read_display_stream(buffer, StreamKind::Stderr, limit, multiline_secrets)?
-    };
+    let read = read_display_streams(buffer, &metadata.mode, limit, multiline_secrets)?;
     let secrets = task.completion_secrets.lock().ok();
     let masker = secrets.as_deref().and_then(Option::as_ref);
     // The secrets can only have been dropped since the first check; a value
@@ -103,130 +127,47 @@ pub(crate) fn masked_display_streams(
     {
         return None;
     }
-    let digest = metadata.completion_ticket_digest.as_deref();
-    let mask = |text: &str| {
-        let masked = mask_display_text(text, masker);
-        crate::log_redact::redact_ticket_digest(&masked, digest)
-            .ok()
-            .map(Cow::into_owned)
+    let mask = |text: &str| -> Option<String> {
+        let masked = masker.map_or_else(
+            || crate::log_redact::aft_redactor(text),
+            |masker| masker.redact(text),
+        );
+        crate::log_redact::redact_ticket_digest(
+            &masked,
+            metadata.completion_ticket_digest.as_deref(),
+        )
+        .ok()
+        .map(|text| text.into_owned())
     };
-    let stdout = mask_display_stream(stdout, masker, digest)?;
-    let stderr = mask_display_stream(stderr, masker, digest)?;
+    let stdout = mask(&read.stdout)?;
+    let stderr = mask(&read.stderr)?;
     // A bounded detail prefix is not the end of the output.
-    let tail = (stdout.omitted_bytes == 0 && stderr.omitted_bytes == 0)
-        .then(|| {
-            crate::bash_background::frames::bash_tail(metadata, &stdout.start, &stderr.start, &mask)
-        })
+    let tail = (read.unread == 0)
+        .then(|| crate::bash_background::frames::bash_tail(metadata, &stdout, &stderr, &mask))
         .flatten();
     Some(MaskedDisplay {
-        stdout,
-        stderr,
+        streams: (stdout, stderr),
+        unread: read.unread,
         tail,
     })
 }
 
-fn mask_display_text<'a>(text: &'a str, masker: Option<&SecretValues>) -> Cow<'a, str> {
-    masker.map_or_else(
-        || crate::log_redact::aft_redactor(text),
-        |masker| masker.redact(text),
-    )
-}
-
-fn mask_display_stream(
-    mut stream: DisplayStream,
-    masker: Option<&SecretValues>,
-    digest: Option<&str>,
-) -> Option<DisplayStream> {
-    use crate::log_redact::{
-        redact_ticket_digest, ticket_digest_windows, TICKET_REDACTION_BYTES,
-        TICKET_REDACTION_WINDOWS,
-    };
-    if stream.start_unavailable {
-        return Some(stream);
-    }
-    let start = mask_display_text(&stream.start, masker);
-    let masked_start = redact_ticket_digest(&start, digest).ok()?.into_owned();
-    if let Some(raw_end) = stream.end.take() {
-        let end = mask_display_text(&raw_end, masker);
-        // Keep one ticket masking budget for both ends of a stream. Splitting
-        // the display must not let more ticket candidates through the guard.
-        let masked_end = (digest.is_none()
-            || (start.len() + end.len() <= TICKET_REDACTION_BYTES
-                && ticket_digest_windows(&start) + ticket_digest_windows(&end)
-                    <= TICKET_REDACTION_WINDOWS))
-            .then(|| redact_ticket_digest(&end, digest).ok())
-            .flatten();
-        if let Some(end) = masked_end {
-            let cut = display_end_start(&end);
-            stream.omitted_bytes += cut as u64;
-            stream.omitted_lines += count_newlines(end[..cut].as_bytes());
-            stream.end = Some(end[cut..].to_owned());
-        } else {
-            stream.omitted_bytes += stream.end_capture_bytes;
-            stream.omitted_lines += count_newlines(raw_end.as_bytes());
-        }
-    }
-    stream.start = masked_start;
-    if stream.omitted_bytes == 0 {
-        // The two read windows can meet. Don't add an end member when no
-        // output was omitted.
-        if let Some(end) = stream.end.take() {
-            stream.start.push_str(&end);
-        }
-    }
-    Some(stream)
-}
-
-fn display_end_start(text: &str) -> usize {
-    let mut start = text.len().saturating_sub(DISPLAY_END_BYTES);
-    while !text.is_char_boundary(start) {
-        start += 1;
-    }
-    if start > 0 && text.as_bytes()[start - 1] != b'\n' {
-        let window = &text[start..];
-        if let Some(i) = window.strip_suffix('\n').unwrap_or(window).find('\n') {
-            start += i + 1;
-        }
-    }
-    start
-}
-
-/// A stream that fits in `limit` plus [`LINE_FINISH_BYTES`] is read whole.
-/// Longer captures keep whole-line windows for masking. If a middle window
-/// cannot prove the suffix starts outside a secret, only the prefix is used.
 fn read_display_stream(
     buffer: &BgBuffer,
     stream: StreamKind,
     limit: u64,
     multiline_secrets: bool,
-) -> Option<DisplayStream> {
+) -> Option<(String, u64)> {
     let len = buffer.stream_len_checked(stream).ok()?;
     if len > DISK_LIMIT_BYTES {
         return None;
     }
     let wanted = limit.saturating_add(LINE_FINISH_BYTES);
-    let read = |start, count| {
-        let bytes = buffer.read_stream_bytes(stream, start, count).ok()?;
-        (bytes.len() as u64 == count).then_some(bytes)
-    };
-    if len <= wanted {
-        return Some(DisplayStream {
-            start: String::from_utf8_lossy(&read(0, len)?).into_owned(),
-            ..DisplayStream::default()
-        });
+    if len <= wanted || multiline_secrets {
+        let bytes = buffer.read_stream_bytes(stream, 0, len).ok()?;
+        return Some((String::from_utf8_lossy(&bytes).into_owned(), 0));
     }
-    let withhold = || {
-        Some(DisplayStream {
-            start_unavailable: true,
-            omitted_bytes: len,
-            omitted_lines: scan_display_middle(0, len, false, &read)?.0,
-            ..DisplayStream::default()
-        })
-    };
-    if multiline_secrets {
-        return withhold();
-    }
-    let bytes = read(0, wanted)?;
+    let mut bytes = buffer.read_stream_bytes(stream, 0, wanted).ok()?;
     let limit = limit as usize;
     let cut = match bytes[limit.min(bytes.len())..]
         .iter()
@@ -238,88 +179,13 @@ fn read_display_stream(
             .rposition(|byte| *byte == b'\n')
             .map_or(0, |offset| offset + 1),
     };
-    let start = String::from_utf8_lossy(&bytes[..cut]).into_owned();
-    if json_secret_crosses_boundary(&start) {
-        return withhold();
+    bytes.truncate(cut);
+    let text = String::from_utf8_lossy(&bytes).into_owned();
+    if crate::log_redact::json_secret_value_open_at_end(&text, text.len()) {
+        let bytes = buffer.read_stream_bytes(stream, 0, len).ok()?;
+        return Some((String::from_utf8_lossy(&bytes).into_owned(), 0));
     }
-    let cut = cut as u64;
-    let end_window = len
-        .saturating_sub(DISPLAY_END_BYTES as u64 + LINE_FINISH_BYTES)
-        .max(cut);
-    let end_bytes = read(end_window, len - end_window)?;
-    let end_line = if end_window == cut {
-        Some(0)
-    } else {
-        end_bytes[..end_bytes.len().saturating_sub(1)]
-            .iter()
-            .position(|&b| b == b'\n')
-            .map(|i| i + 1)
-    };
-    let end_start = end_line.map_or(len, |line| end_window + line as u64);
-    let check_safety = end_line.is_some() && !crate::log_redact::has_private_key_marker(&start);
-    let (mut omitted_lines, safe_end) = scan_display_middle(cut, end_start, check_safety, &read)?;
-    let end = if safe_end {
-        end_line.map(|i| String::from_utf8_lossy(&end_bytes[i..]).into_owned())
-    } else {
-        None
-    };
-    let mut omitted_bytes = end_start - cut;
-    if end.is_none() {
-        omitted_bytes = len - cut;
-        if let Some(line) = end_line {
-            omitted_lines += count_newlines(&end_bytes[line..]);
-        }
-    }
-    Some(DisplayStream {
-        start,
-        end,
-        omitted_bytes,
-        omitted_lines,
-        end_capture_bytes: len - end_start,
-        ..DisplayStream::default()
-    })
-}
-
-fn count_newlines(bytes: &[u8]) -> u64 {
-    bytes.iter().filter(|&&byte| byte == b'\n').count() as u64
-}
-
-fn json_secret_crosses_boundary(text: &str) -> bool {
-    crate::log_redact::json_secret_value_open_at_end(text, text.len())
-        || crate::log_redact::json_secret_label_open_at_end(text)
-}
-
-fn scan_display_middle(
-    mut start: u64,
-    end: u64,
-    mut safe: bool,
-    read: &impl Fn(u64, u64) -> Option<Vec<u8>>,
-) -> Option<(u64, bool)> {
-    let mut lines = 0;
-    let mut pending = Vec::new();
-    while start < end {
-        let bytes = read(start, scan_chunk_bytes().min(end - start))?;
-        start += bytes.len() as u64;
-        lines += count_newlines(&bytes);
-        if !safe {
-            continue;
-        }
-        pending.extend_from_slice(&bytes);
-        if let Some(last) = pending.iter().rposition(|&b| b == b'\n') {
-            let text = String::from_utf8_lossy(&pending[..=last]);
-            // These are the format patterns that can begin in the middle
-            // and continue into the end window. An ambiguous boundary makes
-            // the end ineligible; none of the middle is rendered or masked.
-            safe = !crate::log_redact::has_private_key_marker(&text)
-                && !json_secret_crosses_boundary(&text);
-            pending.drain(..=last);
-        }
-        if !safe || pending.len() > MAX_WINDOW_LINE_BYTES {
-            safe = false;
-            pending.clear();
-        }
-    }
-    Some((lines, safe && pending.is_empty()))
+    Some((text, len - cut as u64))
 }
 
 /// A task's pipe capture as the completion preview masks it: stdout, a newline
