@@ -170,7 +170,17 @@ mod tests {
     fn call(name: &str, arguments: Value) -> ToolCallRequest {
         let mut call = ToolCallRequest::new("grep", arguments);
         call.call_key = Some(name.into());
-        call.schema_pin = Some(test_record_pin("grep"));
+        // A forwarded call can carry a separate display pin without using it
+        // as a published tool schema pin for execution admission.
+        call.origin = Some(
+            subc_protocol::tool_call::CallOrigin::new(
+                subc_protocol::Principal::Reserved {
+                    module_id: "prefrontal".into(),
+                },
+                name,
+            )
+            .with_schema_pin(test_record_pin("grep")),
+        );
         call
     }
 
@@ -433,7 +443,7 @@ mod tests {
         ));
         assert!(writes.is_empty());
         let reply: Value = serde_json::from_slice(&reply.body).unwrap();
-        assert_eq!(reply["errorCode"], "tool_disabled", "{reply}");
+        assert_eq!(reply["code"], "tool_disabled", "{reply}");
     }
 
     #[test]
@@ -478,7 +488,7 @@ mod tests {
         let (reply, writes) = run(exchange(
             &root,
             route(&root, true),
-            call("byte-cut", json!({"pattern":"needle", "max_results":400})),
+            call("byte-cut", json!({"pattern":"needle"})),
             true,
         ));
         let reply: Value = serde_json::from_slice(&reply.body).unwrap();
@@ -495,7 +505,10 @@ mod tests {
         assert_eq!(writes[0].1["shownHits"], rows);
         assert_eq!(writes[0].1["totalHits"], 412);
         assert_eq!(writes[0].1["totalFiles"], 2);
-        assert_eq!(writes[0].1["cutReasons"], json!(["bytes", "line_clipped"]));
+        assert_eq!(
+            writes[0].1["cutReasons"],
+            json!(["rows", "bytes", "line_clipped"])
+        );
         assert!(text.contains("run.log: 12 lines"));
         assert_eq!(
             writes[1].1["files"][0]["hits"].as_array().unwrap().len(),
@@ -509,10 +522,7 @@ mod tests {
         let (reply, writes) = run(exchange(
             &root,
             route(&root, true),
-            call(
-                "offset",
-                json!({"pattern":"needle", "offset":2, "max_results":1}),
-            ),
+            call("offset", json!({"pattern":"needle", "offset":399})),
             true,
         ));
         let reply: Value = serde_json::from_slice(&reply.body).unwrap();
@@ -520,13 +530,13 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("12 lines in 1 file (listed with offset=0)"));
-        assert_eq!(writes[0].1["offset"], 2);
+        assert_eq!(writes[0].1["offset"], 399);
         assert_eq!(writes[0].1["shownFiles"], 1);
         assert_eq!(writes[0].1["shownHits"], 1);
         assert_eq!(writes[1].1["countedOnlyFiles"], 1);
         assert_eq!(writes[1].1["countedOnlyHits"], 12);
         assert_eq!(writes[1].1["files"].as_array().unwrap().len(), 1);
-        assert_eq!(writes[1].1["files"][0]["hits"][0]["line"], 3);
+        assert_eq!(writes[1].1["files"][0]["hits"][0]["line"], 400);
     }
 
     #[test]

@@ -3041,12 +3041,13 @@ mod tests {
         }))
         .unwrap();
         let baseline = crate::commands::semantic_search::handle_semantic_search(&req, &ctx);
-        let expected =
-            crate::commands::semantic_search::snippet_bounds::window_snippet_line(&line, 1600);
-        assert!(
-            baseline.success && baseline.data["text"].as_str().unwrap().contains(&expected),
-            "{baseline:?}"
-        );
+        assert!(baseline.success, "{baseline:?}");
+        assert_eq!(baseline.data["result_count"], 1);
+        assert_eq!(baseline.data["results"][0]["match_text"], "needle");
+        assert!(baseline.data["text"]
+            .as_str()
+            .unwrap()
+            .starts_with("wide.txt\n1: é"));
         let slot = crate::capture::Slot::new(1 << 20);
         let _capture = crate::capture::enter(Some(slot));
         let reply = crate::commands::semantic_search::handle_semantic_search(&req, &ctx);
