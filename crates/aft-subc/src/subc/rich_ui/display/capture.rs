@@ -266,6 +266,173 @@ mod tests {
         });
     }
 
+    mod search {
+        use super::*;
+        use crate::run_tool_call::{run_tool_call, ToolCallContext, ToolCallOutcome};
+        use crate::subc::rich_ui::records::registry;
+        use crate::subc::{control_flags, route_key, wire};
+        use cortexkit_role_tool_display::{
+            canonical_body, schema::validate_detail, validate_write, DisplayWrite,
+        };
+
+        #[test]
+        fn registered_search_aliases_publish_equal_facts_and_keep_the_wire_reply() {
+            let (_dir, route) = setup("display-search-record");
+            let root = &route.project_root;
+            std::fs::create_dir(root.join("src")).unwrap();
+            std::fs::write(root.join("src/lib.rs"), "pub fn sliceNeedle() {}\n").unwrap();
+            let ctx = crate::subc::test_support::inspect_context(root);
+            ctx.update_config(|config| {
+                config.indexes.trigram = true;
+                config.indexes.semantic = false;
+            });
+            aft_engine::test_bridge::display_data::surfaces::serve_text_index_for_test(&ctx);
+
+            let run = |name: &str, suffix: &str, args: Value, enabled: bool| {
+                let call_key = format!("display-{name}-{suffix}");
+                let pin = test_record_pin(name);
+                let (key, mut call) = call(&route, name, &call_key, pin.clone());
+                call.arguments = args.clone();
+                let counter = if enabled {
+                    Registered
+                } else {
+                    RegisterUnsupportedTool
+                };
+                let before = counters::value_for_test(counter);
+                if enabled {
+                    with_test_resolver(|| register(&key, &route, &call));
+                } else {
+                    register(&key, &route, &call);
+                }
+                assert!(counters::value_for_test(counter) > before);
+
+                let context = ToolCallContext {
+                    project_root: root.clone(),
+                    request_id: "display-search-reply".into(),
+                    ..Default::default()
+                };
+                // The daemon strips the AFT prefix for translation and rendering
+                // but retains the original call name for display registration.
+                let format =
+                    crate::subc_format::FormatContext::from_tool_call("search", &args, root);
+                let result = {
+                    let _guard = enter(Some(&key));
+                    assert_eq!(current().is_some(), enabled);
+                    let ToolCallOutcome::Unary(result) = run_tool_call(
+                        "search",
+                        args,
+                        &format,
+                        &context,
+                        &ctx,
+                        &|request, ctx| {
+                            assert_eq!(request.command, "semantic_search");
+                            crate::commands::semantic_search::handle_semantic_search(&request, ctx)
+                        },
+                        None,
+                        None,
+                    );
+                    handler_ready(Some(&key), &result.response);
+                    result
+                };
+                let error = !result.response.success;
+                reply(&key, false, error, result.response.data["code"].as_str());
+
+                // Encode both daemon reply forms, retaining the structured body
+                // so accidentally serialized capture facts would change the bytes.
+                let bytes = [false, true].map(|negotiated| {
+                    let mut policy =
+                        wire::ToolResponsePolicy::from(crate::subc::BindTrust::FirstParty);
+                    policy.tool_result_body = negotiated;
+                    let mut outgoing = wire::build_tool_response_frame(
+                        subc_protocol::PROTOCOL_VERSION,
+                        route_key(41, 1),
+                        7,
+                        control_flags(),
+                        &result,
+                        policy,
+                    )
+                    .unwrap();
+                    outgoing.project_tool_result().unwrap();
+                    outgoing.frame.body
+                });
+
+                let writes = writes();
+                if !enabled {
+                    assert!(writes.is_empty());
+                    return (bytes, Vec::new());
+                }
+                let schema = (registry::lookup(name).unwrap().schema)();
+                assert_eq!(writes.len(), if error { 1 } else { 2 });
+                assert_eq!(writes[0].kind, DisplayKind::Record);
+                if !error {
+                    assert_eq!(writes[1].kind, DisplayKind::Detail);
+                }
+                let bodies = writes
+                    .into_iter()
+                    .map(|item| {
+                        assert_eq!(item.identity.call_key, call_key);
+                        assert_eq!(item.identity.schema_pin, pin);
+                        assert_eq!(item.batch_start, 0);
+                        let map = item.body.as_object().unwrap();
+                        match item.kind {
+                            DisplayKind::Record => validate_record(map, &schema).unwrap(),
+                            DisplayKind::Detail => validate_detail(map).unwrap(),
+                            _ => panic!("unexpected publication: {:?}", item.kind),
+                        }
+                        let write = DisplayWrite::new(
+                            item.identity.runner,
+                            &call_key,
+                            item.kind,
+                            &pin,
+                            map.clone(),
+                        );
+                        let canonical = canonical_body(map).unwrap();
+                        assert_eq!(
+                            validate_write(&write, &outbox::ceilings()).unwrap(),
+                            canonical
+                        );
+                        assert!(!String::from_utf8(canonical)
+                            .unwrap()
+                            .contains(&root.to_string_lossy().to_string()));
+                        let mut body = item.body;
+                        body.as_object_mut().unwrap().remove("durationMs");
+                        body
+                    })
+                    .collect();
+                (bytes, bodies)
+            };
+
+            sink();
+            let args = json!({"query":"sliceNe[e-f]dle", "path":root.join("src")});
+            let (golden, _) = run("aft_search", "off", args.clone(), false);
+            let (qualified_reply, qualified) = run("aft_search", "on", args.clone(), true);
+            let (alias_reply, alias) = run("search", "on", args, true);
+            assert_eq!(qualified_reply, golden);
+            assert_eq!(alias_reply, golden);
+            assert_eq!(
+                (registry::lookup("aft_search").unwrap().schema)(),
+                (registry::lookup("search").unwrap().schema)()
+            );
+            assert_eq!(qualified, alias);
+            assert_eq!(
+                qualified[0],
+                json!({"outcome":"success","query":"sliceNe[e-f]dle","folder":"src",
+                "shownResults":1,"shownFiles":1,"coverage":"complete","totalResults":1,"totalFiles":1})
+            );
+            assert_eq!(qualified[1]["files"][0]["path"], "src/lib.rs");
+            assert_eq!(qualified[1]["files"][0]["results"][0]["match"], "words");
+
+            let error_args = json!({"query":" leading space", "pattern":"["});
+            let (golden_error, _) = run("aft_search", "error-off", error_args.clone(), false);
+            let (error_reply, error) = run("aft_search", "error-on", error_args, true);
+            assert_eq!(error_reply, golden_error);
+            assert_eq!(
+                error,
+                vec![json!({"outcome":"error","reason":"invalid_pattern"})]
+            );
+        }
+    }
+
     #[test]
     fn aliases_are_admitted_with_separate_pins_and_the_same_schema() {
         let (_dir, route) = setup("display-resolver-aliases");
