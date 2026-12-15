@@ -136,7 +136,7 @@ fn detail(facts: GrepFacts, leaving: Vec<(&'static str, Value)>, limit: usize) -
     Some(Value::Object(detail))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::subc::*;
@@ -161,7 +161,9 @@ mod tests {
         else {
             panic!("expected a bound route");
         };
-        *principal_id = Some("reserved:broca".into());
+        // Display registration needs a reserved principal. Classic runner
+        // principals drop structuredContent, so use a non-runner principal.
+        *principal_id = Some("reserved:prefrontal".into());
         route
     }
 
@@ -531,7 +533,7 @@ mod tests {
     fn grep_builder_moves_a_kind_invalid_pattern_without_normalizing_it() {
         let root = Path::new(".");
         let pattern = " \tneedle ";
-        for detail_limit in [80, 200] {
+        for detail_limit in [40, 200] {
             let mut record = json!({"durationMs":0,"outcome":"success"});
             let detail = build(Build {
                 body: &mut record,
@@ -557,11 +559,50 @@ mod tests {
             })
             .unwrap();
             assert!(record.get("pattern").is_none());
-            assert_eq!(detail["pattern"], pattern);
-            assert_eq!(detail["recordMoved"], json!(["pattern"]));
+            if detail_limit == 40 {
+                assert!(detail.get("pattern").is_none());
+                assert_eq!(detail["recordOmitted"], json!(["pattern"]));
+            } else {
+                assert_eq!(detail["pattern"], pattern);
+                assert_eq!(detail["recordMoved"], json!(["pattern"]));
+            }
             validate(DisplayKind::Record, &record);
             validate(DisplayKind::Detail, &detail);
             assert!(canonical_body(detail.as_object().unwrap()).unwrap().len() <= detail_limit);
         }
+    }
+
+    #[test]
+    fn grep_builder_uses_a_lower_bound_for_incomplete_searches() {
+        let mut record = json!({"outcome":"success","durationMs":0});
+        let detail = build(Build {
+            body: &mut record,
+            arguments: &json!({"pattern":"needle"}),
+            root: Path::new("."),
+            facts: Some(Facts::Grep(GrepFacts {
+                folder: Some(".".into()),
+                shown_files: 0,
+                shown_hits: 0,
+                total_files: 2,
+                total_hits: 11,
+                complete: false,
+                offset: 70,
+                cut_reasons: vec!["store_cap", "time_limit"],
+                files: vec![],
+                counted_only_files: 0,
+                counted_only_hits: 0,
+                omitted_items: 0,
+            })),
+            detail_limit: 200,
+            error: false,
+            consent_denied: false,
+        })
+        .unwrap();
+        assert_eq!(record["coverage"], "incomplete");
+        assert_eq!(record["totalHitsLowerBound"], 11);
+        assert!(record.get("totalHits").is_none());
+        assert!(record.get("totalFiles").is_none());
+        validate(DisplayKind::Record, &record);
+        validate(DisplayKind::Detail, &detail);
     }
 }
