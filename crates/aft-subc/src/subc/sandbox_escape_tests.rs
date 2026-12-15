@@ -1104,11 +1104,7 @@ async fn sandbox_escape_unreadable_outside_refuse_keeps_path_denial() {
 async fn sandbox_escape_unreadable_protected_path_is_refused_before_any_card() {
     let reply = unreadable_outside_escape(crate::config::OutsideProject::Ask, true).await;
     let response = reply.response_for_test();
-    assert_eq!(
-        response.data["code"],
-        crate::protocol::ERROR_PERMISSION_REQUIRED
-    );
-    assert_eq!(response.data["asks"][0]["unreadable"], true);
+    assert_eq!(response.data["code"], "path_access_denied", "{response:?}");
 }
 
 #[cfg(unix)]
@@ -1326,6 +1322,39 @@ async fn sandbox_escape_checks_literal_arguments_of_unreadable_bash_heads() {
                     json!({
                         "command": command,
                         "env": {"PROGRAM": "head"},
+                        "escape_sandbox": "Check the sandbox escape policy.",
+                    }),
+                );
+                if reply.data["code"] != "path_access_denied" {
+                    mismatches.push(format!(
+                        "no_responder={no_responder}, bash_permissions={bash_permissions}, {command}: {reply:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_checks_literal_tar_operands_with_unreadable_options() {
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = escape_argument_fixture();
+    let mut mismatches = Vec::new();
+    for no_responder in [false, true] {
+        for bash_permissions in [false, true] {
+            f.ctx
+                .update_config(|cfg| cfg.bash_permissions = bash_permissions);
+            for command in [
+                "tar -c -L --no-recursion -f public.tar private",
+                "tar -c -X --no-recursion -f public.tar private",
+            ] {
+                let reply = escape_preflight_reply(
+                    &f,
+                    no_responder,
+                    json!({
+                        "command": command,
                         "escape_sandbox": "Check the sandbox escape policy.",
                     }),
                 );
