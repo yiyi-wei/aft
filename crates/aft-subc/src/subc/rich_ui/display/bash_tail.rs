@@ -93,16 +93,25 @@ mod tests {
     const MIB: usize = 1024 * 1024;
 
     fn bash_call(name: &str, stdout: &str, stderr: &str) -> (Vec<Publication>, Vec<u8>) {
-        let (_dir, root) = crate::subc::test_support::test_root(name);
+        let (dir, root_id) = crate::subc::test_support::test_root(name);
+        let root = dir.path();
         std::fs::write(root.join("stdout.txt"), stdout).unwrap();
         std::fs::write(root.join("stderr.txt"), stderr).unwrap();
-        let ctx = crate::subc::test_support::inspect_context(&root);
+        let ctx = crate::test_context(
+            Box::new(crate::parser::TreeSitterProvider::new()),
+            crate::config::Config {
+                project_root: Some(root.into()),
+                storage_dir: Some(root.join("storage")),
+                experimental_bash_background: true,
+                ..crate::config::Config::default()
+            },
+        );
+        ctx.set_harness(crate::harness::Harness::Opencode);
         ctx.update_config(|config| {
-            config.experimental_bash_background = true;
             config.bash.changed_files = crate::config::BashChangedFiles::Off;
             config.sandbox.profile.head = crate::config::SandboxMode::Off;
         });
-        let mut route = crate::subc::test_support::route_identity(&root, name);
+        let mut route = crate::subc::test_support::route_identity(&root_id, name);
         let data = Arc::get_mut(&mut route.0).unwrap();
         data.role = crate::subc::tool_provider::RouteRole::ToolProviderV1;
         if let crate::sandbox_spawn::AuthenticatedPrincipal::RouteBind { principal_id, .. } =
@@ -165,7 +174,7 @@ mod tests {
         if let Some(value) = response.data.get_mut("task_id") {
             *value = json!("bash-fixed");
         }
-        let format = crate::subc_format::FormatContext::from_tool_call("bash", &args, &root);
+        let format = crate::subc_format::FormatContext::from_tool_call("bash", &args, root);
         let result = crate::run_tool_call::finish_tool_call_response(
             "bash", &format, response, false, None, None,
         );
@@ -213,7 +222,7 @@ mod tests {
             &DisplayWrite::new(
                 record.identity.runner.clone(),
                 &record.identity.call_key,
-                record.kind,
+                record.kind.clone(),
                 &record.identity.schema_pin,
                 records::object(record.body.clone()),
             ),
@@ -231,7 +240,7 @@ mod tests {
                 &DisplayWrite::new(
                     detail.identity.runner.clone(),
                     &detail.identity.call_key,
-                    detail.kind,
+                    detail.kind.clone(),
                     &detail.identity.schema_pin,
                     object.clone(),
                 ),
@@ -263,10 +272,18 @@ mod tests {
 
     #[test]
     fn registered_bash_reply_matches_the_pre_cut_golden() {
-        let (_, reply) = bash_call(
-            "bash-wire-golden",
-            "stdout first\nstdout last\n",
-            "stderr first\nstderr last\n",
+        let stdout = "stdout first\nstdout last\n";
+        let stderr = "stderr first\nstderr last\n";
+        let (writes, reply) = bash_call("bash-wire-golden", stdout, stderr);
+        let detail = writes
+            .iter()
+            .find(|item| item.kind == DisplayKind::Detail)
+            .unwrap();
+        let legacy = json!({"schema":"aft/bash-detail/1", "revision":1, "phase":"foreground_finished", "stdout":stdout, "stderr":stderr});
+        assert_eq!(detail.body, legacy);
+        assert_eq!(
+            records::cut_detail(detail.body.clone(), 32 * 1024),
+            Some(legacy)
         );
         if std::env::var_os("AFT_PRINT_BASH_ENDS_GOLDEN").is_some() {
             println!("BASH_REPLY_GOLDEN={}", String::from_utf8_lossy(&reply));
