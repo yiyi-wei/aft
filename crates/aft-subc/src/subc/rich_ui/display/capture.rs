@@ -269,6 +269,7 @@ mod tests {
     mod search {
         use super::*;
         use crate::run_tool_call::{run_tool_call, ToolCallContext, ToolCallOutcome};
+        use crate::subc::rich_ui::records::registry;
         use crate::subc::{control_flags, route_key, wire};
         use cortexkit_role_tool_display::{
             canonical_body, schema::validate_detail, validate_write, DisplayWrite,
