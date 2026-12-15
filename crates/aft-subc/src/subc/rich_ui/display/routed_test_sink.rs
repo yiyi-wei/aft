@@ -62,6 +62,22 @@ impl RoutedTestSink {
         .await
         .unwrap_or_else(|_| panic!("no {expected:?} display write for {}", self.capture_key))
     }
+
+    pub(in crate::subc) async fn next_write(&mut self, expected: DisplayKind) -> Value {
+        let (kind, body) = tokio::time::timeout(Duration::from_secs(30), self.writes.recv())
+            .await
+            .unwrap_or_else(|_| panic!("no {expected:?} display write for {}", self.capture_key))
+            .expect("display sink is registered");
+        assert_eq!(kind, expected, "out of order display write: {body}");
+        body
+    }
+
+    pub(in crate::subc) fn assert_empty(&mut self) {
+        assert_eq!(
+            self.writes.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        );
+    }
 }
 
 impl Drop for RoutedTestSink {
