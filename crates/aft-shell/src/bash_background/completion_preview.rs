@@ -521,18 +521,65 @@ impl BgTaskRegistry {
         starts_capture: bool,
         ends_capture: bool,
     ) -> Result<(String, String), UnavailablePreview> {
-        let task = self.task(task_id);
-        let ticket_digest = task.as_ref().and_then(|task| {
-            task.lock_state()
-                .ok()
-                .and_then(|state| state.metadata.completion_ticket_digest.clone())
-        });
-        let guard = task.as_ref().map(|task| {
-            task.completion_secrets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        let Some(secrets) = guard.as_deref().and_then(Option::as_ref) else {
+        let task = self.task(task_id).ok_or_else(UnavailablePreview::restart)?;
+        let ticket_digest = task
+            .lock_state()
+            .ok()
+            .and_then(|state| state.metadata.completion_ticket_digest.clone());
+        Self::render_watch_preview_of(
+            &task,
+            bytes,
+            range,
+            starts_capture,
+            ends_capture,
+            ticket_digest.as_deref(),
+        )
+    }
+
+    /// Mask a match from the watch's existing scan window without reopening the
+    /// artifact. If redaction cannot be established, there is no display text.
+    #[doc(hidden)]
+    pub fn masked_watch_match(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        capture_boundaries: (bool, bool),
+    ) -> Option<String> {
+        let task = self.task_for_session(task_id, session_id)?;
+        let ticket_digest = task
+            .lock_state()
+            .ok()?
+            .metadata
+            .completion_ticket_digest
+            .clone();
+        let (starts_capture, ends_capture) = capture_boundaries;
+        Self::render_watch_preview_of(
+            &task,
+            bytes,
+            range,
+            starts_capture,
+            ends_capture,
+            ticket_digest.as_deref(),
+        )
+        .ok()
+        .map(|(matched, _)| matched)
+    }
+
+    fn render_watch_preview_of(
+        task: &BgTask,
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        starts_capture: bool,
+        ends_capture: bool,
+        ticket_digest: Option<&str>,
+    ) -> Result<(String, String), UnavailablePreview> {
+        let guard = task
+            .completion_secrets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(secrets) = guard.as_ref() else {
             return Err(UnavailablePreview::restart());
         };
         Self::mask_window_with_values(
@@ -541,7 +588,7 @@ impl BgTaskRegistry {
             starts_capture,
             ends_capture,
             secrets,
-            ticket_digest.as_deref(),
+            ticket_digest,
         )
     }
 
@@ -949,17 +996,54 @@ impl BgTaskRegistry {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
         });
-        let masked = match guard.as_deref().and_then(Option::as_ref) {
-            Some(secrets) => secrets.redact(text),
-            None if metadata.has_safe_completion_redaction_after_restart() => aft_redactor(text),
-            None => return crate::log_redact::SECRET_PLACEHOLDER.into(),
-        };
-        crate::log_redact::redact_ticket_digest(
-            &masked,
+        Self::mask_task_text(
+            text,
+            guard.as_deref().and_then(Option::as_ref),
+            metadata.has_safe_completion_redaction_after_restart(),
             metadata.completion_ticket_digest.as_deref(),
         )
-        .map(|text| text.into_owned())
-        .unwrap_or_else(|_| crate::log_redact::SECRET_PLACEHOLDER.into())
+        .unwrap_or_else(|| crate::log_redact::SECRET_PLACEHOLDER.into())
+    }
+
+    /// Apply the task's notice masking to text from its authorized snapshot.
+    #[doc(hidden)]
+    pub fn masked_watch_metadata(
+        &self,
+        task_id: &str,
+        session_id: &str,
+        text: &str,
+    ) -> Option<String> {
+        let task = self.task_for_session(task_id, session_id)?;
+        let (safe_after_restart, ticket_digest) = {
+            let state = task.lock_state().ok()?;
+            (
+                state.metadata.has_safe_completion_redaction_after_restart(),
+                state.metadata.completion_ticket_digest.clone(),
+            )
+        };
+        let guard = task.completion_secrets.lock().ok()?;
+        Self::mask_task_text(
+            text,
+            guard.as_ref(),
+            safe_after_restart,
+            ticket_digest.as_deref(),
+        )
+    }
+
+    fn mask_task_text(
+        text: &str,
+        secrets: Option<&crate::log_redact::SecretValues>,
+        safe_after_restart: bool,
+        ticket_digest: Option<&str>,
+    ) -> Option<String> {
+        let masked = match secrets {
+            Some(secrets) => secrets.redact(text),
+            None if safe_after_restart => aft_redactor(text),
+            None => return None,
+        };
+        crate::log_redact::redact_ticket_digest(&masked, ticket_digest)
+            .ok()
+            .map(|text| text.into_owned())
     }
 
     pub(super) fn mask_completion_text(&self, task_id: &str, text: &mut String) {
