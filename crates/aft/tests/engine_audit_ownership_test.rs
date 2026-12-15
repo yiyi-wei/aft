@@ -81,6 +81,7 @@ fn slices() -> Vec<Slice> {
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/kind_priors.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/mod.rs"),
                 FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/entry.rs"),
+                FenceRule::Exact("crates/aft-tools/src/commands/semantic_search/entry/capture.rs"),
                 FenceRule::Exact(
                     "crates/aft-tools/src/commands/semantic_search/entry/external_hook_tests.rs",
                 ),
@@ -115,6 +116,7 @@ fn slices() -> Vec<Slice> {
                 "crates/aft-tools/src/commands/semantic_search/kind_priors.rs",
                 "crates/aft-tools/src/commands/semantic_search/mod.rs",
                 "crates/aft-tools/src/commands/semantic_search/entry.rs",
+                "crates/aft-tools/src/commands/semantic_search/entry/capture.rs",
                 "crates/aft-tools/src/commands/semantic_search/entry/external_hook_tests.rs",
                 "crates/aft-tools/src/commands/semantic_search/nearest_names.rs",
                 "crates/aft-index/src/search_b2/plan_table.rs",

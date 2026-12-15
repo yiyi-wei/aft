@@ -198,7 +198,10 @@ mod tests {
         let file = root.join("a.rs");
         std::fs::write(&file, "fn main() {}\n").unwrap();
         let ctx = test_support::inspect_context(root);
-        let success = SUCCESS.replace("\"$FILE\"", &serde_json::to_string(&file).unwrap());
+        // The filesystem fallback returns the canonical path, including the
+        // Windows `\\?\` prefix that ProjectRootId removes from the root.
+        let canonical_file = file.canonicalize().unwrap();
+        let success = SUCCESS.replace("\"$FILE\"", &serde_json::to_string(&canonical_file).unwrap());
         let legacy_error = format!("{ERROR_HEAD}{ERROR_TAIL}");
         let negotiated_error = format!(r#"{ERROR_HEAD}"errorCode":"invalid_request",{ERROR_TAIL}"#);
         for (pattern, expected) in [

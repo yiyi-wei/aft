@@ -273,11 +273,13 @@ mod tests {
 
         #[tokio::test]
         async fn requested_text_window_agrees_on_plain_and_tagged_reads() {
-            let (dir, route) = setup("read-record-range");
-            let file = dir.path().join("range.txt");
+            let (_dir, route) = setup("read-record-range");
+            // Use the route's project identity: macOS temporary paths can
+            // enter the same directory through an alias such as /var.
+            let file = route.project_root.join("range.txt");
             let text: String = (1..=2000).map(|line| format!("line {line}\n")).collect();
             std::fs::write(&file, text).unwrap();
-            let ctx = subc::test_support::inspect_context(dir.path());
+            let ctx = subc::test_support::inspect_context(&route.project_root);
             let expected: Vec<_> = (120..=245)
                 .map(|line| json!({"line":line,"text":format!("line {line}")}))
                 .collect();
@@ -287,7 +289,7 @@ mod tests {
                 ("absolute", json!(file), Some(json!(2000))),
             ] {
                 if key == "tagged" {
-                    enable_hashline(&ctx, dir.path());
+                    enable_hashline(&ctx, &route.project_root);
                 }
                 let (record, detail, reply) = read(
                     &ctx,
@@ -395,7 +397,7 @@ mod tests {
         #[tokio::test]
         async fn ranged_revision_records_the_requested_path_not_the_staged_blob() {
             let (dir, route) = setup("read-record-revision");
-            let ctx = subc::test_support::inspect_context(dir.path());
+            let ctx = subc::test_support::inspect_context(&route.project_root);
             ctx.update_config(|config| config.revision_reads = true);
             let git = |args: &[&str]| {
                 let result = crate::git_test_support::git_command()

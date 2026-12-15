@@ -246,7 +246,7 @@ mod tests {
             )
         }
 
-        fn encoded(&self, response: Response, negotiated: bool, layout: &ResolvedTask) -> String {
+        fn encoded(response: Response, negotiated: bool) -> String {
             use crate::subc::{
                 manifest::control_flags,
                 route_state::route_key,
@@ -266,16 +266,7 @@ mod tests {
             )
             .unwrap();
             frame.project_tool_result().unwrap();
-            let quote = |value: &str| serde_json::to_string(value).unwrap();
-            let mut bytes = String::from_utf8(frame.body.clone()).unwrap();
-            for (path, token) in [
-                (&layout.paths.stdout, "${STDOUT}"),
-                (&layout.paths.stderr, "${STDERR}"),
-                (&self.root, "${PROJECT}"),
-            ] {
-                bytes = bytes.replace(&quote(path.to_str().unwrap()), &quote(token));
-            }
-            bytes
+            String::from_utf8(frame.body.clone()).unwrap()
         }
 
         fn capture(
@@ -360,15 +351,24 @@ mod tests {
     #[test]
     fn bash_status_reply_golden() {
         // Captured with the same fixture and wire encoder before status capture was added.
-        const SUCCESS: &str = concat!(
+        const SUCCESS_HEAD: &str = concat!(
             r#"{"content":[{"type":"text","text":"Task bash-00000000000000a1: failed (exit 13)\noutput page (next outputOffset: 14, has_more: false):\ntdout sample\n\nstderr page (next stderrOffset: 15, has_more: false):\nderr sample!\n"}],"isError":false,"#,
             r#""structuredContent":{"id":"status-reply","success":true,"task_id":"bash-00000000000000a1","status":"failed","command":"printf sample","mode":"pipes","started_at":1700000000000,"duration_ms":1350,"exit_code":13,"child_pid":null,"workdir":"${PROJECT}","#,
             r#""output_preview":"stdout sample\n\nstderr sample!\n","output_truncated":false,"output_path":"${STDOUT}","stderr_path":"${STDERR}","live_descendants":null,"live_descendants_unavailable":"not_checked","#,
+        );
+        const SUCCESS_TAIL: &str = concat!(
             r#""output_page_text":"tdout sample\n","output_chunk_base64":"dGRvdXQgc2FtcGxlCg==","output_next_offset":14,"output_has_more":false,"stderr_page_text":"derr sample!\n","stderr_chunk_base64":"ZGVyciBzYW1wbGUhCg==","stderr_next_offset":15,"stderr_has_more":false,"#,
             r#""text":"Task bash-00000000000000a1: failed (exit 13)\noutput page (next outputOffset: 14, has_more: false):\ntdout sample\n\nstderr page (next stderrOffset: 15, has_more: false):\nderr sample!\n"}}"#,
         );
         const LEGACY_ERROR: &str = r#"{"content":[{"type":"text","text":"The viewed task was not found."}],"isError":true,"structuredContent":{"id":"status-reply","success":false,"code":"task_not_found","message":"The viewed task was not found.","text":"The viewed task was not found."}}"#;
         const NEGOTIATED_ERROR: &str = r#"{"content":[{"type":"text","text":"The viewed task was not found."}],"isError":true,"errorCode":"task_not_found","structuredContent":{"id":"status-reply","success":false,"code":"task_not_found","message":"The viewed task was not found.","text":"The viewed task was not found."}}"#;
+        // Windows reports why a pipes task has no descendant listing.
+        let platform_field = if cfg!(windows) {
+            r#""live_descendants_summary":"live descendant check n/a on Windows (background tasks do not use a Job Object)","#
+        } else {
+            ""
+        };
+        let success = format!("{SUCCESS_HEAD}{platform_field}{SUCCESS_TAIL}");
         let fixture = Fixture::new();
         let layout = fixture.seed(BgMode::Pipes, false);
         fixture.change(&layout, |task| {
@@ -379,7 +379,7 @@ mod tests {
             for (arguments, expected) in [
                 (
                     json!({"task_id": TASK, "output_offset": 1, "stderr_offset": 2}),
-                    SUCCESS,
+                    success.as_str(),
                 ),
                 (
                     json!({"task_id": MISSING}),
@@ -390,11 +390,26 @@ mod tests {
                     },
                 ),
             ] {
-                let (response, _, _) = fixture.capture(arguments, SESSION, LIMIT);
+                let baseline = {
+                    let _guard = aft_tools::capture::enter(None);
+                    fixture.status(arguments.clone(), SESSION, true)
+                };
+                let (response, _, _) = fixture.capture(arguments.clone(), SESSION, LIMIT);
+                let mut wire = Fixture::encoded(response, negotiated);
                 assert_eq!(
-                    fixture.encoded(response, negotiated, &layout).as_bytes(),
-                    expected.as_bytes()
+                    wire,
+                    Fixture::encoded(baseline, negotiated),
+                    "capture changed the reply: {arguments}; negotiated={negotiated}"
                 );
+                let quote = |value: &str| serde_json::to_string(value).unwrap();
+                for (path, token) in [
+                    (&layout.paths.stdout, "${STDOUT}"),
+                    (&layout.paths.stderr, "${STDERR}"),
+                    (&fixture.root, "${PROJECT}"),
+                ] {
+                    wire = wire.replace(&quote(path.to_str().unwrap()), &quote(token));
+                }
+                assert_eq!(wire, expected, "{arguments}; negotiated={negotiated}");
             }
         }
     }

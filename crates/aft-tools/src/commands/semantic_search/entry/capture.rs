@@ -180,8 +180,23 @@ fn cut_bytes(omitted: usize) -> usize {
 
 fn project_path(path: &str, root: &Path) -> Option<String> {
     let path = Path::new(path);
+    #[cfg(windows)]
+    let normalized;
     let path = if path.is_absolute() {
-        path.strip_prefix(root).ok()?
+        if let Ok(relative) = path.strip_prefix(root) {
+            relative
+        } else {
+            #[cfg(windows)]
+            {
+                // Indexed file paths may start with `\\?\` while the configured
+                // root does not. Compare spellings without reopening either.
+                use crate::windows_path::normalize_windows_path;
+                normalized = normalize_windows_path(path);
+                normalized.strip_prefix(normalize_windows_path(root)).ok()?
+            }
+            #[cfg(not(windows))]
+            return None;
+        }
     } else {
         path
     };
@@ -247,6 +262,17 @@ mod tests {
     };
     use crate::{protocol::RawRequest, symbols::SymbolKind};
 
+    #[cfg(windows)]
+    #[test]
+    fn project_path_accepts_verbatim_files_under_a_dos_root_only() {
+        let root = Path::new(r"C:\work\project");
+        assert_eq!(
+            project_path(r"\\?\C:\work\project\src\lib.rs", root).as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(project_path(r"\\?\C:\work\other\src\lib.rs", root), None);
+        assert_eq!(project_path(r"\\?\C:\work\project\..\secret.rs", root), None);
+    }
     fn row(
         root: &Path,
         file: &str,

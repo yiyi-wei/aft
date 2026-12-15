@@ -435,14 +435,27 @@ fn capture_file_failure(
         .unwrap();
         frame.project_tool_result().unwrap();
         let mut bytes = String::from_utf8(frame.frame.body).unwrap();
-        // Keep the wire bytes intact apart from the temporary root prefix.
-        for path in [std::fs::canonicalize(root).unwrap(), root.to_path_buf()] {
+        // The reply can name the fixture root in native paths or in
+        // forward-slash display paths. Keep every other wire byte intact.
+        let canonical = std::fs::canonicalize(root).unwrap();
+        for path in [
+            crate::path_identity::normalize_path(&canonical),
+            canonical,
+            root.to_path_buf(),
+        ] {
             let prefix = format!("{}{}", path.display(), std::path::MAIN_SEPARATOR);
-            let escaped = serde_json::to_string(&prefix).unwrap();
-            bytes = bytes.replace(&escaped[1..escaped.len() - 1], "<project>/");
+            let replace_prefix = |wire: &str, prefix: &str| {
+                let escaped = serde_json::to_string(prefix).unwrap();
+                wire.replace(&escaped[1..escaped.len() - 1], "<project>/")
+            };
+            bytes = replace_prefix(&bytes, &prefix);
+            #[cfg(windows)]
+            {
+                bytes = replace_prefix(&bytes, &prefix.replace('\\', "/"));
+            }
         }
         assert!(!bytes.contains("hunkIndex"));
-        blake3::hash(bytes.as_bytes()).to_hex().to_string()
+        bytes
     });
     (detail.body.clone(), replies)
 }
@@ -574,7 +587,13 @@ fn patch_failure_wire_and_detail_goldens() {
         ),
     ] {
         let (detail, wire) = capture_file_failure(tool, name, input, prior_miss_bytes);
-        assert_eq!(wire, expected_wire, "{name}: wire bytes changed");
+        for (bytes, expected) in wire.iter().zip(expected_wire) {
+            assert_eq!(
+                blake3::hash(bytes.as_bytes()).to_hex().as_str(),
+                expected,
+                "{name}: wire bytes changed: {bytes}"
+            );
+        }
         let legacy = match name {
             "indexed-misses" | "budgeted-misses" => {
                 let legacy = legacy_patch_failures(&detail, prior_miss_bytes != 0);
