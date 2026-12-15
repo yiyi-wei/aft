@@ -521,28 +521,47 @@ impl BgTaskRegistry {
         starts_capture: bool,
         ends_capture: bool,
     ) -> Result<(String, String), UnavailablePreview> {
-        let task = self.task(task_id);
-        let ticket_digest = task.as_ref().and_then(|task| {
-            task.lock_state()
-                .ok()
-                .and_then(|state| state.metadata.completion_ticket_digest.clone())
-        });
-        let guard = task.as_ref().map(|task| {
-            task.completion_secrets
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-        });
-        let Some(secrets) = guard.as_deref().and_then(Option::as_ref) else {
-            return Err(UnavailablePreview::restart());
-        };
-        Self::mask_window_with_values(
+        self.render_watch_preview_window_with_source(
+            task_id,
             bytes,
             range,
             starts_capture,
             ends_capture,
-            secrets,
-            ticket_digest.as_deref(),
         )
+        .map(|(text, _)| text)
+    }
+
+    pub(super) fn render_watch_preview_window_with_source(
+        &self,
+        task_id: &str,
+        bytes: &[u8],
+        range: std::ops::Range<usize>,
+        starts_capture: bool,
+        ends_capture: bool,
+    ) -> Result<((String, String), Arc<BgTask>), UnavailablePreview> {
+        let task = self.task(task_id).ok_or_else(UnavailablePreview::restart)?;
+        let ticket_digest = task
+            .lock_state()
+            .ok()
+            .and_then(|state| state.metadata.completion_ticket_digest.clone());
+        let rendered = {
+            task.completion_secrets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+                .ok_or_else(UnavailablePreview::restart)
+                .and_then(|secrets| {
+                    Self::mask_window_with_values(
+                        bytes,
+                        range,
+                        starts_capture,
+                        ends_capture,
+                        secrets,
+                        ticket_digest.as_deref(),
+                    )
+                })?
+        };
+        Ok((rendered, task))
     }
 
     pub(super) fn mask_window_with_values(
