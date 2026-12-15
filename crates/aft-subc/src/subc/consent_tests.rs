@@ -412,7 +412,9 @@ mod program_approvals {
             for (index, (decision, start, error)) in [
                 ("allow_once", 1, None),
                 ("deny", 1, Some(("access_declined", "consent"))),
-                ("allow_once", 2, Some(("invalid_range", "invalid_range"))),
+                // The retained reply names the bad range. The display publisher
+                // receives no typed reason and falls back to "failed", not "consent".
+                ("allow_once", 2, Some(("invalid_range", "failed"))),
             ]
             .into_iter()
             .enumerate()
