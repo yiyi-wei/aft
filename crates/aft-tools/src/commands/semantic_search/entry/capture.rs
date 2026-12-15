@@ -271,8 +271,12 @@ mod tests {
             Some("src/lib.rs")
         );
         assert_eq!(project_path(r"\\?\C:\work\other\src\lib.rs", root), None);
-        assert_eq!(project_path(r"\\?\C:\work\project\..\secret.rs", root), None);
+        assert_eq!(
+            project_path(r"\\?\C:\work\project\..\secret.rs", root),
+            None
+        );
     }
+
     fn row(
         root: &Path,
         file: &str,
