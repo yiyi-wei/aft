@@ -288,6 +288,7 @@ pub fn handle_with_observation_only(
             } else {
                 let mode = snapshot.info.mode.clone();
                 let mut data = json!(snapshot);
+                let mut pages = capture::Pages::new(&task_id, task_session, disk_paths.as_ref());
                 if let Some(reason) = &store_unavailable {
                     data["store_unavailable"] = json!(reason);
                     data["output_preview"] = json!(format!(
@@ -319,12 +320,7 @@ pub fn handle_with_observation_only(
                     ) {
                         Ok(page) => {
                             data["output_page_text"] =
-                                json!(ctx.bash_background().masked_status_page(
-                                    &task_id,
-                                    artifact,
-                                    offset.min(page.next_offset),
-                                    &page.bytes
-                                ));
+                                json!(pages.render(ctx, artifact, offset, &page));
                             if mode == BgMode::Pty
                                 && matches!(output_mode.as_deref(), Some("raw" | "both"))
                             {
@@ -355,13 +351,12 @@ pub fn handle_with_observation_only(
                             offset,
                         ) {
                             Ok(page) => {
-                                data["stderr_page_text"] =
-                                    json!(ctx.bash_background().masked_status_page(
-                                        &task_id,
-                                        crate::bash_background::persistence::TaskArtifact::Stderr,
-                                        offset.min(page.next_offset),
-                                        &page.bytes
-                                    ));
+                                data["stderr_page_text"] = json!(pages.render(
+                                    ctx,
+                                    crate::bash_background::persistence::TaskArtifact::Stderr,
+                                    offset,
+                                    &page
+                                ));
                                 data["stderr_chunk_base64"] =
                                     json!(base64::engine::general_purpose::STANDARD
                                         .encode(page.bytes));
@@ -378,6 +373,7 @@ pub fn handle_with_observation_only(
                         }
                     }
                 }
+                pages.finish(&mut snapshot);
                 let mut response = Response::success(&req.id, data);
                 if structured_output && !in_flight {
                     super::bash_orchestrate::attach_structured_output(
