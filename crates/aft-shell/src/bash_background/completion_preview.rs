@@ -538,8 +538,7 @@ impl BgTaskRegistry {
         range: std::ops::Range<usize>,
         starts_capture: bool,
         ends_capture: bool,
-    ) -> Result<((String, String), std::sync::Arc<super::registry::BgTask>), UnavailablePreview>
-    {
+    ) -> Result<((String, String), Arc<BgTask>), UnavailablePreview> {
         let task = self.task(task_id).ok_or_else(UnavailablePreview::restart)?;
         let ticket_digest = task
             .lock_state()

@@ -561,11 +561,14 @@ mod tests {
     #[test]
     fn bash_status_missing_foreign_and_erased_observations_have_no_task_facts() {
         use crate::bash_background::watches::WatchPattern;
+        use aft_engine::test_bridge::bash_remote::registry_support::register_unpersisted_watch;
         let fixture = Fixture::new();
         let db = std::sync::Arc::new(std::sync::Mutex::new(
             crate::db::open(&fixture.root.join("aft.db")).unwrap(),
         ));
         fixture.ctx.set_db(db.clone());
+        let registry = fixture.ctx.bash_background();
+        registry.set_db_pool(db.clone());
         let layout = fixture.seed(BgMode::Pipes, false);
         fixture.change(&layout, |task| {
             task.shell_call = Some(description("Not visible to the observer"))
@@ -584,14 +587,12 @@ mod tests {
         missing(MISSING, SESSION);
         missing(TASK, "not-the-owner");
 
-        let registry = fixture.ctx.bash_background();
-        registry
-            .register_watch(
-                TASK.into(),
-                WatchPattern::Substring("never matches".into()),
-                false,
-            )
-            .unwrap();
+        register_unpersisted_watch(
+            registry,
+            TASK.into(),
+            WatchPattern::Substring("never matches".into()),
+            false,
+        );
         crate::db::bash_tasks::delete_bash_task(
             &db.lock().unwrap(),
             &crate::harness::Harness::Runner.storage_segment(),
