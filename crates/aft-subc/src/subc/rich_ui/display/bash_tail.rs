@@ -92,7 +92,7 @@ mod tests {
 
     const MIB: usize = 1024 * 1024;
 
-    fn bash_call(name: &str, stdout: &str, stderr: &str) -> (Vec<Publication>, Vec<u8>) {
+    fn bash_call(name: &str, stdout: &str, stderr: &str) -> (Vec<Publication>, String) {
         let (dir, root_id) = crate::subc::test_support::test_root(name);
         let root = dir.path();
         std::fs::write(root.join("stdout.txt"), stdout).unwrap();
@@ -165,14 +165,15 @@ mod tests {
             assert!(!item.body.to_string().contains(root.to_str().unwrap()));
         }
 
-        // Hold measurement and task identity fixed before rendering the wire reply.
+        // Hold measurement and the fixture's temporary artifact location
+        // fixed before rendering the wire reply.
         for name in ["duration_ms", "elapsed_ms"] {
             if let Some(value) = response.data.get_mut(name) {
                 *value = json!(0);
             }
         }
-        if let Some(value) = response.data.get_mut("task_id") {
-            *value = json!("bash-fixed");
+        if response.data["output_path"].is_string() {
+            response.data["output_path"] = json!("$OUTPUT_PATH");
         }
         let format = crate::subc_format::FormatContext::from_tool_call("bash", &args, root);
         let result = crate::run_tool_call::finish_tool_call_response(
@@ -187,7 +188,9 @@ mod tests {
             crate::subc::BindTrust::FirstParty,
         )
         .unwrap();
-        (publications, frame.frame.body.to_vec())
+        // The task ID also appears in the handler's formatted output footer.
+        let body = std::str::from_utf8(&frame.frame.body).unwrap();
+        (publications, body.replace(&task, "bash-fixed"))
     }
 
     fn sample(size: usize, first: &str, last: &str) -> String {
@@ -285,10 +288,9 @@ mod tests {
             records::cut_detail(detail.body.clone(), 32 * 1024),
             Some(legacy)
         );
-        if std::env::var_os("AFT_PRINT_BASH_ENDS_GOLDEN").is_some() {
-            println!("BASH_REPLY_GOLDEN={}", String::from_utf8_lossy(&reply));
-        } else {
-            assert_eq!(reply, b"BASELINE");
-        }
+        // Captured with the original Bash producer. Only the fixture's task
+        // ID, temporary artifact path and duration are normalized.
+        let golden = r#"{"content":[{"type":"text","text":"stdout first\nstdout last\nstderr first\nstderr last\n[task bash-fixed]"}],"isError":false,"structuredContent":{"id":"bash-wire-golden","success":true,"output":"stdout first\nstdout last\nstderr first\nstderr last\n[task bash-fixed]","task_id":"bash-fixed","status":"completed","mode":"pipes","exit_code":0,"output_preview":"stdout first\nstdout last\nstderr first\nstderr last\n","output_truncated":false,"truncated":false,"output_path":"$OUTPUT_PATH","timed_out":false,"duration_ms":0,"text":"stdout first\nstdout last\nstderr first\nstderr last\n[task bash-fixed]"}}"#;
+        assert_eq!(reply, golden);
     }
 }
