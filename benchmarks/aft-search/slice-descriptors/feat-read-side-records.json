@@ -1,0 +1,9 @@
+{
+  "slice_class": "engine_unwired",
+  "targeted_mechanism": "none",
+  "kind": "harness",
+  "fixtures": [
+    "crates/aft/tests/integration/tool_call_parity_test.rs"
+  ],
+  "note": "Collects display facts for app rows only when a registered test resolver asks for them. Search requests, candidates, ranking, routing and the agent-visible reply bytes are unchanged; the aft_search record test compares legacy and negotiated replies byte for byte with capture on and off."
+}
