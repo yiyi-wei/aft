@@ -33,6 +33,9 @@ fn handle_semantic_search_with_disclosure(req: &RawRequest, ctx: &AppContext) ->
         }
     }
     disclose_skipped_folders(req, ctx, &mut response);
+    if let Some(slot) = crate::capture::current() {
+        capture::finished(&response, ctx.config().project_root.as_deref(), &slot);
+    }
     response
 }
 
