@@ -432,7 +432,9 @@ mod program_approvals {
                     json!({"path":path,"edits":[{"oldString":"unheld","newString":"edited"}]}),
                     edit_dispatch as DispatchFn,
                     edit_pin,
-                    "access_declined",
+                    // The shipped completion uses the existing display fallback,
+                    // independently of the retained reply's access_declined code.
+                    "failed",
                 ),
             ]
             .into_iter()
