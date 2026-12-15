@@ -396,7 +396,9 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test]
     async fn zoom_record_registered_aliases_keep_normalized_entries_and_reply_bytes() {
-        use crate::run_tool_call::{run_tool_call, ToolCallContext, ToolCallOutcome};
+        use crate::run_tool_call::{
+            run_tool_call, ToolCallContext, ToolCallOutcome, ToolCallResult,
+        };
         use crate::subc::{self, test_support, tool_provider::LedgerEdge, wire};
         use std::sync::Arc;
         use subc_protocol::tool_call::ToolCallRequest;
@@ -442,7 +444,7 @@ mod tests {
             assert!(result.response.success, "{:?}", result.response.data);
             result
         };
-        let encoded = |result| {
+        let encoded = |result: &ToolCallResult| {
             [false, true].map(|negotiated| {
                 let mut policy = wire::ToolResponsePolicy::for_retention();
                 policy.tool_result_body = negotiated;

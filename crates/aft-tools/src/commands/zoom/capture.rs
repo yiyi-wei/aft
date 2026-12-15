@@ -38,6 +38,7 @@ struct PendingTarget {
 
 struct Capture {
     facts: ZoomFacts,
+    root: Option<PathBuf>,
     targets: Vec<PendingTarget>,
     target: Option<usize>,
     leaf: usize,
@@ -70,7 +71,7 @@ pub(super) fn run(
     let slot = capture::current();
     let state = slot
         .as_ref()
-        .map(|slot| Capture::new(req, slot.detail_limit()));
+        .map(|slot| Capture::new(req, ctx, slot.detail_limit()));
     let _restore = Restore(ACTIVE.with(|active| active.replace(state)));
     let response = invoke();
     if let Some(slot) = slot {
@@ -143,7 +144,7 @@ pub(super) fn use_logical_paths(revision: &RevisionSession) {
                 .and_then(|path| revision.logical_path(&path));
         }
         for path in capture.followed.values_mut() {
-            // A missing mapping cannot be replaced with the staged name.
+            // If the revision has no logical path, withhold the temporary file path.
             *path = revision.logical_path(path).unwrap_or_default();
         }
     });
@@ -192,7 +193,7 @@ fn encoded(value: &impl serde::Serialize) -> usize {
 }
 
 impl Capture {
-    fn new(req: &RawRequest, limit: usize) -> Self {
+    fn new(req: &RawRequest, ctx: &AppContext, limit: usize) -> Self {
         let single = usable(req.params.get("file").or_else(|| req.params.get("url"))).is_some();
         let batch = req.params["targets"].as_array().map_or(0, Vec::len);
         Self {
@@ -200,6 +201,11 @@ impl Capture {
                 target_count: batch + usize::from(single),
                 ..ZoomFacts::default()
             },
+            root: ctx
+                .config()
+                .project_root
+                .as_deref()
+                .map(crate::path_identity::normalize_path),
             targets: Vec::new(),
             target: None,
             leaf: 0,
@@ -222,14 +228,39 @@ impl Capture {
         if index != self.targets.len() {
             return;
         }
-        let fits = pay(&mut self.target_bytes, minimum + file.map_or(0, str::len));
+        let remote = file.is_some_and(|file| is_http_url(file) || is_github_read_target(file));
+        let input_path = file.and_then(|file| {
+            if remote {
+                return Some(Path::new(file));
+            }
+            let path = Path::new(file);
+            if path.is_absolute() {
+                path.strip_prefix(self.root.as_deref()?).ok()
+            } else {
+                Some(path)
+            }
+        });
+        let fits = pay(
+            &mut self.target_bytes,
+            minimum + input_path.map_or(0, |path| path.as_os_str().len()),
+        );
         if !fits && self.facts.target_count != 1 {
             return;
         }
+        let input = input_path.filter(|_| fits).and_then(|path| {
+            if remote {
+                file.map(str::to_owned)
+            } else {
+                relative(path)
+            }
+        });
+        if !fits {
+            self.facts.omitted_items += 1;
+        }
         self.target = Some(index);
         self.targets.push(PendingTarget {
-            input: file.filter(|_| fits).map(str::to_owned),
-            remote: file.is_some_and(|file| is_http_url(file) || is_github_read_target(file)),
+            input,
+            remote,
             resolved: None,
             requested: None,
             leaves: first_leaf..first_leaf,
@@ -284,14 +315,9 @@ fn pay_strings(remaining: &mut usize, strings: &[String]) -> bool {
 impl Capture {
     fn finish(mut self, ctx: &AppContext, response: &Response) -> ZoomFacts {
         let mapper = ReadManifestPaths::for_context(ctx);
-        let root = ctx
-            .config()
-            .project_root
-            .as_deref()
-            .map(crate::path_identity::normalize_path);
         let project_path = |path: &Path| {
             let mapped = mapper.map(path);
-            relative(mapped.strip_prefix(root.as_deref()?).ok()?)
+            relative(mapped.strip_prefix(self.root.as_deref()?).ok()?)
         };
         if self.facts.target_count == 1 {
             self.facts.project_path = self
@@ -328,15 +354,10 @@ impl Capture {
 
         self.facts.omitted_items += self.facts.target_count.saturating_sub(self.targets.len());
         for target in self.targets {
-            let path = if target.remote {
-                target.input
-            } else if let Some(resolved) = target.resolved {
+            let path = if let Some(resolved) = target.resolved {
                 project_path(&resolved)
             } else {
-                target
-                    .input
-                    .as_deref()
-                    .and_then(|input| relative(Path::new(input)))
+                target.input
             };
             let mut result = TargetResult::default();
             let mut add = |position, leaf: &Value| {
