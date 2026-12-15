@@ -65,11 +65,13 @@ pub fn handle_outline(req: &RawRequest, ctx: &AppContext) -> Response {
 }
 
 fn handle_outline_with_snapshot(req: &RawRequest, ctx: &AppContext) -> Response {
+    let capture = capture::Scope::enter(ctx);
     let mut response = crate::context::confinement::with_floor_disclosure(|| {
         crate::bounded_io_command::command(req, ctx, handle_outline_inner)
     });
     super::url_output::redact_url_cache_paths(req, ctx, &mut response);
     super::read_manifest::normalize_response_content_files(ctx, &mut response.data);
+    capture.finish(&response);
     response
 }
 
@@ -91,6 +93,7 @@ fn handle_outline_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     }
 
     if let Some(directory) = req.params.get("directory").and_then(|v| v.as_str()) {
+        capture::folder(req);
         let dir_path = match ctx.validate_read_path(&req.id, req.session(), Path::new(directory)) {
             Ok(path) => path,
             Err(resp) if resp.data["code"] == "path_not_found" => {
@@ -112,6 +115,8 @@ fn handle_outline_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         let include_tests = include_tests_param(req);
         let files =
             outline_files_from_discovery(&discovery.files, project_root.as_deref(), include_tests);
+        capture::resolved(directory, &dir_path);
+        capture::batch_directory(0, files.len(), &discovery);
         let walk_incomplete = discovery.walk_truncated
             || discovery.collection_truncated
             || discovery.skipped_foreign_mounts > 0;
@@ -161,6 +166,7 @@ fn handle_outline_inner(req: &RawRequest, ctx: &AppContext) -> Response {
     if let Some(files_arr) = req.params.get("files").and_then(|v| v.as_array()) {
         let project_root = ctx.config().project_root.clone();
         let (files, files_capped) = requested_outline_files(files_arr);
+        capture::array(req, files_arr, files_capped);
         let files = files.into_iter().map(String::from).collect::<Vec<_>>();
         let total_files_requested = files_arr.len();
         let (rendered, skipped_files) = match outline_many_files(
@@ -233,6 +239,7 @@ fn handle_outline_inner(req: &RawRequest, ctx: &AppContext) -> Response {
         }
     };
 
+    capture::single(None);
     outline_single_target(req, ctx, file)
 }
 
@@ -252,7 +259,7 @@ fn outline_file_not_found(id: &str, file: &str) -> Response {
 /// single-target calls and entries in a batch.
 fn outline_single_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Response {
     if is_github_read_target(file) {
-        return handle_github_outline(req, ctx, file);
+        return capture::github(file, || handle_github_outline(req, ctx, file));
     }
     if is_http_url(file) {
         if let Some(deadline) = crate::url_fetch::document_work_deadline() {
@@ -287,6 +294,7 @@ fn outline_resolved_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Re
         }
         Err(resp) => return resp,
     };
+    capture::resolved(file, &path);
     if aft_base::work_deadline::expired() {
         return url_outline_deadline_response(&req.id);
     }
@@ -312,6 +320,16 @@ fn outline_resolved_target(req: &RawRequest, ctx: &AppContext, file: &str) -> Re
             .unwrap_or_default()
             .to_string();
         text = format_url_outline(file, redirect_to.as_deref(), &text, false);
+        capture::single_file();
+        capture::url_cap(
+            &text,
+            super::url_output::URL_OUTPUT_BYTES,
+            "a filtered URL",
+            false,
+        );
+        capture::single_done(
+            response.data["complete"] != false && text.len() <= super::url_output::URL_OUTPUT_BYTES,
+        );
         super::url_output::cap_text(
             &mut text,
             super::url_output::URL_OUTPUT_BYTES,
@@ -377,6 +395,7 @@ fn outline_single_file(
             .map(|f| f.to_string_lossy().to_string())
             .unwrap_or_else(|| file.to_string())
     };
+    capture::single_file();
     let mut text = if downloaded_language(&path) == Some("systemverilog") {
         let mut output = format!("{filename}\n");
         render_hdl_entries(&entries, "", 1, &mut output, true);
@@ -384,6 +403,7 @@ fn outline_single_file(
     } else {
         format_single_file_tree(&filename, &entries)
     };
+    capture::url_rendered(&text);
     let mut complete = recovery.is_none();
     if let Some(recovery) = recovery {
         text.insert_str(filename.len() + 1, &format!("{}\n", recovery.warning()));
@@ -401,6 +421,12 @@ fn outline_single_file(
             entries.is_empty(),
         );
         complete &= text.len() <= super::url_output::URL_OUTPUT_BYTES;
+        capture::url_cap(
+            &text,
+            super::url_output::URL_OUTPUT_BYTES,
+            "a smaller URL or section",
+            notice.is_some(),
+        );
         super::url_output::cap_text(
             &mut text,
             super::url_output::URL_OUTPUT_BYTES,
@@ -408,6 +434,7 @@ fn outline_single_file(
         );
     }
 
+    capture::single_done(complete);
     let mut body = serde_json::json!({ "text": text, "complete": complete, "content_files": if is_http_url(file) { vec![] } else { vec![&path] } });
     if let Some(recovery) = recovery {
         body["gaps"] = serde_json::json!([recovery.gap(if is_http_url(file) {
@@ -495,10 +522,12 @@ fn handle_revision_outline(req: &RawRequest, ctx: &AppContext, reference: &str) 
     if is_http_url(file) || is_github_read_target(file) {
         return unsupported("a URL or GitHub address");
     }
+    capture::single(Some(reference));
     let requested = match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
         Ok(path) => path,
         Err(refusal) => return refusal,
     };
+    capture::resolved(file, &requested);
     let session = match crate::revision_read::RevisionSession::open(
         req,
         ctx,
@@ -1661,6 +1690,7 @@ fn handle_outline_files_mode(
         Ok(targets) => targets,
         Err(response) => return response,
     };
+    capture::files_mode(req, targets.len());
 
     let multiple_targets = targets.len() >= 2;
     let project_root = ctx.config().project_root.clone();
@@ -1678,6 +1708,7 @@ fn handle_outline_files_mode(
     let mut skipped_files = Vec::new();
 
     for target in targets {
+        capture::next_files_target();
         if is_http_url(&target) {
             return Response::error(
                 &req.id,
@@ -1691,6 +1722,7 @@ fn handle_outline_files_mode(
                 return outline_directory_not_found(&req.id, &target);
             }
             Err(response) if multiple_targets && response.data["code"] == "denied_floor" => {
+                capture::files_problem(false);
                 skipped_files.push(SkippedFile::new(&target, "denied_floor"));
                 continue;
             }
@@ -1719,6 +1751,7 @@ fn handle_outline_files_mode(
             &dir_path
         };
         let mut discovery = discover_outline_files_for_files_mode(&dir_path);
+        capture::files_group(&dir_path, &discovery);
         discovery
             .files
             .retain(|file| !is_read_excluded(&excluded, Path::new(file)));
@@ -1727,6 +1760,7 @@ fn handle_outline_files_mode(
             match ctx.validate_discovered_outline_path(&req.id, req.session(), Path::new(&file)) {
                 Ok(_) => admitted_files.push(file),
                 Err(response) if response.data["code"] == "denied_floor" => {
+                    capture::files_problem(false);
                     skipped_files.push(SkippedFile::new(file, "denied_floor"));
                     discovery.ignored_entries += 1;
                 }
@@ -1765,6 +1799,11 @@ fn handle_outline_files_mode(
             include_tests,
             &mut file_entries,
             &mut directory_nodes,
+        );
+        capture::files_group_range(
+            root,
+            directory_nodes.len(),
+            files_before..file_entries.len(),
         );
         if file_entries.len() == files_before {
             empty_targets.push(format!(
@@ -1910,6 +1949,7 @@ fn handle_outline_files_mode(
         OutlineTableRow::Rollup(_) => None,
     });
     let recovery_gaps: Vec<_> = recovery_gaps.collect();
+    capture::files_rows(&rows, &file_entries, &directory_nodes);
     file_entries.sort_by(|a, b| a.path.cmp(&b.path));
     let mut response_data = serde_json::json!({
         "text": text,
@@ -2401,6 +2441,7 @@ fn populate_downloaded_file_symbols(
                 entry.recovery = recovery;
             }
             FileSymbolOutcome::Skip(reason) => {
+                capture::files_analysis_skip(reason);
                 skipped_files.push(SkippedFile::new(&entry.path, reason))
             }
             FileSymbolOutcome::GrammarGap(error) => {
@@ -3013,24 +3054,29 @@ fn outline_many_files(
     excluded: &HashSet<PathBuf>,
     mut budget: MultiFileBudget,
 ) -> Result<(RenderedOutline, Vec<SkippedFile>), Response> {
+    capture::batch_start(files.len());
     let mut paths = Vec::new();
     let mut admitted_files = Vec::new();
     // Keep request indices so denied leaves and parse failures share one list.
     let mut skipped_files: Vec<((usize, usize), SkippedFile)> = Vec::new();
     for (index, file) in files.iter().enumerate() {
         if is_http_url(file) {
+            capture::batch_remote(index, file);
             admitted_files.push((index, file, None));
             continue;
         }
         match ctx.validate_read_path(&req.id, req.session(), Path::new(file)) {
             Ok(path) => {
+                capture::batch_local(index, &path);
                 paths.push(path.clone());
                 admitted_files.push((index, file, Some(path)));
             }
             Err(response) if response.data["code"] == "denied_floor" => {
+                capture::batch_problem(index, None, false);
                 skipped_files.push(((index, 0), SkippedFile::new(file, "denied_floor")));
             }
             Err(response) if response.data["code"] == "path_not_found" => {
+                capture::batch_problem(index, None, true);
                 skipped_files.push(((index, 0), SkippedFile::new(file, "file_not_found")));
             }
             Err(response) => return Err(response),
@@ -3074,6 +3120,7 @@ fn outline_many_files(
                         project_root,
                         include_tests_param(req),
                     );
+                    capture::batch_directory(index, discovered.len(), &discovery);
                     total_requested += discovered.len();
                     let mut admitted = Vec::new();
                     for (file_index, discovered) in discovered.into_iter().enumerate() {
@@ -3081,6 +3128,7 @@ fn outline_many_files(
                         {
                             Ok(path) => admitted.push((file_index, discovered, path)),
                             Err(response) if response.data["code"] == "denied_floor" => {
+                                capture::batch_problem(index, None, false);
                                 skipped_files.push((
                                     (index, file_index),
                                     SkippedFile::new(discovered, "denied_floor"),
@@ -3180,6 +3228,7 @@ fn outline_many_files(
             .as_deref()
             .is_some_and(|path| is_read_excluded(excluded, path))
         {
+            capture::batch_problem(index.0, path.as_deref(), false);
             continue;
         }
         if outline_batch_deadline_reached(examined) {
@@ -3187,7 +3236,7 @@ fn outline_many_files(
             break;
         }
         let Some(path) = path else {
-            let response = outline_single_target(req, ctx, &file);
+            let response = capture::batch_url(index.0, || outline_single_target(req, ctx, &file));
             if !response.success {
                 if response.data["message"] == URL_OUTLINE_DEADLINE_MESSAGE {
                     return Err(response);
@@ -3217,6 +3266,7 @@ fn outline_many_files(
         let metadata = match crate::bounded_io::metadata(&path) {
             Ok(metadata) => metadata,
             Err(_) => {
+                capture::batch_problem(index.0, Some(&path), true);
                 writer.content_incomplete |= downloaded_language(&path).is_some();
                 skipped_files.push((index, SkippedFile::new(file, "file_not_found")));
                 continue;
@@ -3228,6 +3278,7 @@ fn outline_many_files(
         if let Some(error) = downloaded_language(&path)
             .and_then(|_| crate::parser::downloaded::check_source_size(&path, metadata.len()).err())
         {
+            capture::batch_problem(index.0, Some(&path), true);
             writer.content_incomplete = true;
             skipped_files.push((
                 index,
@@ -3236,6 +3287,7 @@ fn outline_many_files(
             continue;
         }
         if metadata.len() > MAX_OUTLINE_FILE_BYTES {
+            capture::batch_problem(index.0, Some(&path), false);
             writer.content_incomplete |= downloaded_language(&path).is_some();
             skipped_files.push((index, SkippedFile::new(rel_path, "too_large")));
             continue;
@@ -3251,6 +3303,7 @@ fn outline_many_files(
             });
             if let Err(error) = parsed {
                 if !crate::data_layer::grammar::is_grammar_error(&error) {
+                    capture::batch_problem(index.0, Some(&path), true);
                     writer.content_incomplete = true;
                     skipped_files.push((
                         index,
@@ -3259,6 +3312,7 @@ fn outline_many_files(
                     continue;
                 }
                 writer.content_incomplete = true;
+                capture::batch_file(index.0, &path, "error");
                 if !writer.push_text(format!("{rel_path}\n{}", error), Vec::new(), None, None) {
                     break;
                 }
@@ -3276,6 +3330,7 @@ fn outline_many_files(
             None
         };
         if let Some(reason) = skip {
+            capture::batch_problem(index.0, Some(&path), false);
             writer.content_incomplete |= downloaded_language(&path).is_some();
             batch_parser
                 .as_mut()
@@ -3314,6 +3369,7 @@ fn outline_many_files(
                     structure,
                     language: detect_language(&path),
                 };
+                capture::batch_structure(index.0, &outline);
                 if !writer.push(&outline) {
                     break;
                 }
@@ -3324,10 +3380,12 @@ fn outline_many_files(
                     let mut gap = error.to_error_json();
                     gap["path"] = serde_json::json!(path);
                     writer.gaps.push(gap);
+                    capture::batch_file(index.0, &path, "error");
                     if !writer.push_text(format!("{rel_path}\n{error}"), Vec::new(), None, None) {
                         break;
                     }
                 } else {
+                    capture::batch_problem(index.0, Some(&path), true);
                     skipped_files.push((
                         index,
                         SkippedFile::new(rel_path, outline_error_reason(&error)),
@@ -3339,6 +3397,7 @@ fn outline_many_files(
 
     skipped_files.sort_by_key(|(index, _)| *index);
     let mut rendered = writer.finish();
+    capture::batch_done(&rendered);
     rendered.directory_discovery = directory_discovery;
     Ok((
         rendered,
@@ -4113,6 +4172,7 @@ fn render_entries(entries: &[OutlineEntry], indent: usize, output: &mut String, 
         } else {
             output.push_str(&format!("{}{}\n", prefix, format_entry_compact(entry)));
         }
+        capture::symbol(entry, output);
         if !entry.members.is_empty() {
             for member in &entry.members {
                 if member.kind == "test_summary" {
@@ -4134,6 +4194,7 @@ fn render_entries(entries: &[OutlineEntry], indent: usize, output: &mut String, 
                         format_entry_compact(member)
                     ));
                 }
+                capture::symbol(member, output);
                 // Recurse for deeply nested members
                 if !member.members.is_empty() {
                     render_entries(&member.members, indent + 2, output, with_sig);
@@ -4162,6 +4223,7 @@ fn render_top_level_entries(
         } else {
             output.push_str(&format!("{}{}\n", prefix, format_entry_compact(entry)));
         }
+        capture::symbol(entry, output);
         if entry.kind == "module" {
             render_top_level_entries(&entry.members, indent + 1, output, with_sig, language);
         } else if matches!(
@@ -4182,6 +4244,7 @@ fn render_top_level_entries(
             });
             for member in members.iter().take(TYPE_MEMBER_PREVIEW_CAP) {
                 output.push_str(&format!("{}  .{}\n", prefix, format_entry_with_sig(member)));
+                capture::symbol(member, output);
             }
             let remaining = members.len().saturating_sub(TYPE_MEMBER_PREVIEW_CAP);
             if remaining > 0 {
@@ -4212,6 +4275,7 @@ fn render_hdl_entries(
         } else {
             let _ = writeln!(output, "{prefix}{name} — {rendered}");
         }
+        capture::symbol(entry, output);
         if !entry.members.is_empty() {
             render_hdl_entries(
                 &entry.members,
@@ -4590,6 +4654,7 @@ impl MultiFileTreeWriter {
         if !self.walk_incomplete && !self.cut_short() && used <= self.max_bytes {
             // Fits only as the last file; keep looking for a later one.
             self.pending = Some(block);
+            capture::hold_file();
             return true;
         }
         self.truncated = true;
@@ -4597,6 +4662,7 @@ impl MultiFileTreeWriter {
     }
 
     fn accept(&mut self, block: OutlineBlock) {
+        capture::accept_file();
         let OutlineBlock {
             text,
             parts,
@@ -4619,6 +4685,7 @@ impl MultiFileTreeWriter {
         let Some((start, path, _)) = self.shown_blocks.pop() else {
             return false;
         };
+        capture::revoke_file();
         self.output.truncate(start);
         // A `files` list can name the same file twice. The read manifest must
         // keep a path while any block still shown in the text came from it,
@@ -4643,6 +4710,7 @@ impl MultiFileTreeWriter {
                 // it after all, and there is no room for both.
                 self.truncated = true;
             } else {
+                capture::resume_file();
                 self.accept(block);
             }
         }

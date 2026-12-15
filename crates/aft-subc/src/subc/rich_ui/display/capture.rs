@@ -38,6 +38,42 @@ pub(super) fn detail_byte_limit_override() -> Option<u64> {
     DETAIL_BYTE_LIMIT.get()
 }
 
+pub(in crate::subc) struct ObservedPublication {
+    pub kind: super::DisplayKind,
+    pub call_key: String,
+    pub schema_pin: String,
+    pub body: Value,
+}
+
+impl super::ActiveCall {
+    /// Observe synchronous publications for a call without configuring a writer.
+    pub(in crate::subc) fn observe_publications<T>(
+        call_key: &str,
+        run: impl FnOnce() -> T,
+    ) -> (T, Vec<ObservedPublication>) {
+        struct Reset(Option<Vec<super::Publication>>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                super::TEST_SINK.replace(self.0.take());
+            }
+        }
+        let _reset = Reset(super::TEST_SINK.replace(Some(Vec::new())));
+        let result = run();
+        let publications = super::TEST_SINK.take().unwrap();
+        let publications = publications
+            .into_iter()
+            .filter(|item| item.identity.call_key == call_key)
+            .map(|item| ObservedPublication {
+                kind: item.kind,
+                call_key: item.identity.call_key,
+                schema_pin: item.identity.schema_pin,
+                body: item.body,
+            })
+            .collect();
+        (result, publications)
+    }
+}
+
 pub(super) fn resolve_on_registration(tool: &str) -> Option<Entry> {
     TEST_RESOLVER
         .get()
