@@ -1179,6 +1179,76 @@ async fn sandbox_escape_broca_checks_recursive_operands_before_the_card() {
     assert!(public.read_dir().unwrap().next().is_none());
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn sandbox_escape_checks_generic_arguments_before_the_card() {
+    use crate::config::OutsideProject;
+
+    let _lock = CONSENT_TEST_LOCK.lock().await;
+    let f = fixture(FakeCingulate::up());
+    let root = f.ctx.config().project_root.clone().unwrap();
+    let denied = root.join("private/key");
+    std::fs::create_dir(root.join("private")).unwrap();
+    std::fs::create_dir(root.join("src")).unwrap();
+    std::fs::write(&denied, "fixture").unwrap();
+    std::fs::write(root.join("README.md"), "fixture").unwrap();
+    f.ctx.update_config(|cfg| {
+        cfg.sandbox.profile.head = SandboxMode::Credentials;
+        cfg.sandbox.read_deny = vec![denied];
+    });
+
+    let mut mismatches = Vec::new();
+    for (route, identity) in [("broca", broca_head(&f)), ("direct", head_with_host(&f))] {
+        for mode in [OutsideProject::Ask, OutsideProject::Refuse] {
+            f.ctx.update_config(|cfg| cfg.file_access.outside_project = mode);
+            for (command, expected) in [
+                ("rg pattern private", "path_access_denied"),
+                ("head -c 100 private/key", "path_access_denied"),
+                ("sort --files0-from=private/key", "path_access_denied"),
+                ("tail -n1 ./private/key", "path_access_denied"),
+                ("tree private", "path_access_denied"),
+                ("rg TODO src", "sandbox_escape_declined"),
+                ("head README.md", "sandbox_escape_declined"),
+                (r#"head "$F""#, "sandbox_escape_declined"),
+            ] {
+                let index = f.fake.calls("consent.request").len();
+                let arguments = json!({
+                    "command": command,
+                    "escape_sandbox": "Check the sandbox escape policy.",
+                });
+                let id = CORR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let mut completed = {
+                    let _route = crate::access_policy::ask_route_guard(Some(
+                        access_grants::ask_route_for_call(&identity, "bash", &arguments),
+                    ));
+                    submit_scoped_bash(&f, &identity, &format!("argument-{id}"), arguments).0
+                };
+                let done = tokio::select! {
+                    reply = completed.recv() => reply.expect("head bash reply"),
+                    card = wait_for_request_at(&f.fake, index) => {
+                        assert_eq!(card["kind"], "sandbox_escape", "{card}");
+                        assert_eq!(card["sandbox_escape"]["command"], command);
+                        f.fake.answer(
+                            card["sandbox_escape"]["call_key"].as_str().unwrap(),
+                            answer(&card, "answered", Some("decline")),
+                        );
+                        escape_reply(completed).await
+                    }
+                };
+                let response = done.response_for_test();
+                let actual = response.data["code"].as_str().unwrap();
+                println!("{route} {mode:?} {command}: {actual}");
+                if actual != expected {
+                    mismatches.push(format!(
+                        "{route} {mode:?} {command}: expected {expected}, got {response:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.join("\n"));
+}
+
 /// A classic head with no shell-permission responder drops the scanner's
 /// plain per-command ask before it files the sandbox escape card, so the
 /// read-deny check of the trees a recursive command reads is the only check
