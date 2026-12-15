@@ -1560,8 +1560,9 @@ async fn sandbox_escape_broca_refuses_quoted_flags_and_followed_links_before_the
 /// On a classic head with no shell-permission responder, an option value
 /// decides whether a command walks a read-denied folder: a value `tar
 /// --exclude` takes from the next word is never read as `--no-recursion`,
-/// and a `grep -d` value the scanner can't read may be `recurse`. The first
-/// is refused and the second keeps an ask, both before any card.
+/// and a `grep -d` value the scanner can't read may be `recurse`. A literal
+/// protected operand is refused regardless of how the option is parsed.
+/// Unknown options with ordinary operands still keep their shell asks.
 #[cfg(unix)]
 #[tokio::test]
 async fn sandbox_escape_broca_reads_option_values_before_the_card() {
@@ -1572,7 +1573,8 @@ async fn sandbox_escape_broca_reads_option_values_before_the_card() {
     let private = root.join("private");
     let assets = root.join("assets");
     let public = root.join("public");
-    for folder in [&private, &assets, &public] {
+    let ordinary = root.join("ordinary");
+    for folder in [&private, &assets, &public, &ordinary] {
         std::fs::create_dir(folder).unwrap();
     }
     let denied = private.join("denied.txt");
@@ -1591,6 +1593,22 @@ async fn sandbox_escape_broca_reads_option_values_before_the_card() {
         public.display().to_string(),
     );
     let archive = format!("{public}/private.tar");
+    let unclear_options = |path: &str| {
+        [
+            (
+                "grep-directories-value",
+                format!("grep -d \"${{MODE:-recurse}}\" pattern '{path}'"),
+            ),
+            (
+                "tar-either-reading",
+                format!("tar -c -L --no-recursion -f '{archive}' '{path}'"),
+            ),
+            (
+                "tar-exclude-from-value",
+                format!("tar -c -X --no-recursion -f '{archive}' '{path}'"),
+            ),
+        ]
+    };
     for (id, command) in [
         (
             "tar-exclude-value",
@@ -1598,7 +1616,10 @@ async fn sandbox_escape_broca_reads_option_values_before_the_card() {
         ),
         ("bsd-grep-link", format!("grep -rS pattern '{assets}'")),
         ("cp-hard-links", format!("cp -rl '{assets}' '{public}'")),
-    ] {
+    ]
+    .into_iter()
+    .chain(unclear_options(&private))
+    {
         let refused = head_bash_reply(&f, &identity, id, arguments(command)).await;
         let response = refused.response_for_test();
         assert_eq!(
@@ -1606,20 +1627,7 @@ async fn sandbox_escape_broca_reads_option_values_before_the_card() {
             "{id}: {response:?}"
         );
     }
-    for (id, command) in [
-        (
-            "grep-directories-value",
-            format!("grep -d \"${{MODE:-recurse}}\" pattern '{private}'"),
-        ),
-        (
-            "tar-either-reading",
-            format!("tar -c -L --no-recursion -f '{archive}' '{private}'"),
-        ),
-        (
-            "tar-exclude-from-value",
-            format!("tar -c -X --no-recursion -f '{archive}' '{private}'"),
-        ),
-    ] {
+    for (id, command) in unclear_options(ordinary.to_str().unwrap()) {
         let asked = head_bash_reply(&f, &identity, id, arguments(command)).await;
         let response = asked.response_for_test();
         assert_eq!(
