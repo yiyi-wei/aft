@@ -1674,6 +1674,7 @@ pub(super) async fn handle_tool_call_with_capabilities(
                                 matches!(bind_trust, BindTrust::Untrusted),
                             )
                         } else if bare_name_for_run == "bash_watch" {
+                            let _display = rich_ui::display::enter(ledger_key_for_setup.as_ref());
                             crate::commands::bash_watch::handle_deferred_yieldable(
                                 &request,
                                 Arc::clone(&deferred_ctx),
