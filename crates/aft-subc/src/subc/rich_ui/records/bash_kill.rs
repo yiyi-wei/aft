@@ -280,6 +280,8 @@ mod tests {
         metadata.duration_ms = Some(25);
         metadata.started_at = metadata.finished_at.unwrap() - 25;
         metadata.completion_has_env_secrets = Some(false);
+        metadata.completion_has_non_ticket_env_secrets = Some(false);
+        metadata.completion_has_secret_placeholders = Some(false);
         metadata.shell_call = Some(ShellCall {
             description: Some(DESCRIPTION.into()),
             session: SESSION.into(),
