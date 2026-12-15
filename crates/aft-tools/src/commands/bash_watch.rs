@@ -730,12 +730,12 @@ pub fn handle_deferred_yieldable(
                         .as_ref()
                         .filter(|signal| restart::release_observed(signal));
                     match (release, snapshot) {
-                        (Some(signal), Some(snapshot))
+                        (Some(signal), Some(mut snapshot))
                             if snapshot.info.status != BgTaskStatus::FateUnknown =>
                         {
                             let response = measure(&mut timing.format, || {
                                 if let Some(slot) = &capture {
-                                    capture::store(slot, &watch, &snapshot, &mut waited);
+                                    capture::store(slot, &mut snapshot, &mut waited);
                                 }
                                 watch.reply(&thread_id, snapshot, &waited)
                             });
@@ -765,9 +765,9 @@ pub fn handle_deferred_yieldable(
                         restart::watch_unknown(watch.yield_signal.as_ref().unwrap());
                         return;
                     }
-                    Some(snapshot) => measure(&mut timing.format, || {
+                    Some(mut snapshot) => measure(&mut timing.format, || {
                         if let Some(slot) = &capture {
-                            capture::store(slot, &watch, &snapshot, &mut waited);
+                            capture::store(slot, &mut snapshot, &mut waited);
                         }
                         watch.reply(&thread_id, snapshot, &waited)
                     }),
@@ -1911,7 +1911,7 @@ mod tests {
         output[2 * PAGE + 100..2 * PAGE + 111].copy_from_slice(b"FINAL-MATCH");
         let (dir, mut job) = terminal_watch_with_stdout(&output);
         job.pattern = Some(literal_pattern("FINAL-MATCH"));
-        let snapshot = job
+        let mut snapshot = job
             .registry
             .observed_status(&job.task_id, &job.session, 0)
             .unwrap();
@@ -1956,7 +1956,7 @@ mod tests {
             "the regex window sentence does not describe a cut: {text}"
         );
         let slot = crate::capture::Slot::new(256);
-        capture::store(&slot, &job, &snapshot, &mut waited);
+        capture::store(&slot, &mut snapshot, &mut waited);
         let Some(crate::capture::Facts::BashWatch(facts)) = slot.take() else {
             panic!("the exited watch must capture its scan result");
         };
@@ -2432,6 +2432,14 @@ mod tests {
         let registry = ctx.bash_background();
         registry.set_db_pool(db.clone());
         registry.set_harness(Harness::Opencode);
+        let _launch = crate::bash_background::shell_metadata::enter(
+            crate::bash_background::shell_metadata::ShellCall {
+                description: Some("private description".into()),
+                session: "session".into(),
+                call_id: None,
+                kind: "bash".into(),
+            },
+        );
         let (id, _task) = insert_terminal_piped_task(
             registry,
             &dir,

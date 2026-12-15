@@ -12,8 +12,8 @@ pub(super) fn schema() -> RecordSchema {
             ("description", FieldKind::Label),
             ("state", FieldKind::Code),
             ("exitCode", FieldKind::Integer),
-            ("startedAtMs", FieldKind::Integer),
-            ("finishedAtMs", FieldKind::Integer),
+            ("startedAtMs", FieldKind::Timestamp),
+            ("finishedAtMs", FieldKind::Timestamp),
             ("watchEnd", FieldKind::Code),
             ("coverage", FieldKind::Code),
             ("scanIncompleteReason", FieldKind::Code),
@@ -26,10 +26,7 @@ pub(super) fn schema() -> RecordSchema {
 
 pub(super) fn build(input: Build<'_>) -> Option<Value> {
     if input.error {
-        if input.consent_denied {
-            input.body["reason"] = json!("consent");
-        }
-        return None;
+        return input.stub();
     }
     let Some(Facts::BashWatch(facts)) = input.facts else {
         return None;
@@ -40,10 +37,20 @@ pub(super) fn build(input: Build<'_>) -> Option<Value> {
         body.insert("taskId".into(), task_id);
     }
     body.insert("state".into(), json!(facts.state));
+    if let Some(description) = facts.description {
+        body.insert("description".into(), json!(description));
+    }
     if let Some(code) = facts.exit_code {
         body.insert("exitCode".into(), json!(code));
     }
-    body.insert("startedAtMs".into(), json!(facts.started_at));
+    for (name, value) in [
+        ("startedAtMs", Some(facts.started_at)),
+        ("finishedAtMs", facts.finished_at),
+    ] {
+        if let Some(value) = value.and_then(|value| i64::try_from(value).ok()) {
+            body.insert(name.into(), json!(value));
+        }
+    }
     body.insert("watchEnd".into(), json!(facts.watch_end));
     body.insert(
         "coverage".into(),
@@ -120,6 +127,7 @@ mod tests {
 
     const TASK: &str = "bash-0123456789abcdef";
     const COMMAND: &str = "exit 7";
+    const DESCRIPTION: &str = "Check the fixture task";
     const MATCH: &str = "SWORD-LILAC-914";
     const OUTPUT: &str = "not part of the match: SWORD-LILAC-914, also not matched\n";
     static MATCH_ELAPSED_MS: AtomicU64 = AtomicU64::new(13);
@@ -168,6 +176,12 @@ mod tests {
                 false,
             );
             metadata.started_at = 1_000;
+            metadata.shell_call = Some(crate::bash_background::shell_metadata::ShellCall {
+                description: Some(DESCRIPTION.into()),
+                session: route.session.clone(),
+                call_id: None,
+                kind: "bash".into(),
+            });
             if terminal {
                 metadata.mark_terminal(BgTaskStatus::Failed, Some(7), None);
                 metadata.finished_at = Some(3_000);
@@ -232,8 +246,9 @@ mod tests {
         let mut call = ToolCallRequest::new("bash_watch", json!({"taskId":TASK,"pattern":MATCH}));
         call.call_key = Some(name.into());
         call.schema_pin = Some(display::test_record_pin("bash_watch"));
-        let sink = display::with_detail_byte_limit_for_test(limit, || {
-            display::with_test_resolver(|| RoutedTestSink::capture(&key, route, &call))
+        let sink = RoutedTestSink::observe(&key);
+        display::with_detail_byte_limit_for_test(limit, || {
+            display::with_test_resolver(|| display::register(&key, route, &call))
         });
         (key, sink)
     }
@@ -259,27 +274,25 @@ mod tests {
             .contains(route.root.as_path().to_str().unwrap()));
     }
 
-    fn bodies(key: &Key, route: &RouteIdentity) -> (Value, Value, usize) {
-        let _display = display::enter(Some(key));
-        let slot = aft_tools::capture::current().expect("test capture is registered");
-        let mut record = json!({"outcome":"success","durationMs":13});
-        let detail = build(Build {
-            body: &mut record,
-            arguments: &Value::Null,
-            root: route.root.as_path(),
-            facts: slot.take(),
-            detail_limit: slot.detail_limit(),
-            error: false,
-            consent_denied: false,
-        })
-        .expect("capture supplied authorized watch facts");
+    fn bodies(
+        key: &Key,
+        route: &RouteIdentity,
+        sink: &mut RoutedTestSink,
+        limit: usize,
+    ) -> (Value, Value) {
+        display::reply(key, false, false, None);
+        let (kind, record) = sink.try_next_write().expect("watch record");
+        assert_eq!(kind, DisplayKind::Record);
+        let (kind, detail) = sink.try_next_write().expect("watch detail");
+        assert_eq!(kind, DisplayKind::Detail);
+        assert!(sink.try_next_write().is_none());
         validate(DisplayKind::Record, &record, route);
         validate(DisplayKind::Detail, &detail, route);
         assert_eq!(
-            super::super::cut_detail(detail.clone(), slot.detail_limit()),
+            super::super::cut_detail(detail.clone(), limit),
             Some(detail.clone())
         );
-        (record, detail, slot.detail_limit())
+        (record, detail)
     }
 
     fn wire_bodies(route: &RouteIdentity, response: Response) -> [String; 2] {
@@ -314,7 +327,7 @@ mod tests {
     async fn bash_watch_reply_golden() {
         let (_dir, route, ctx) = fixture();
         persist_task(&route, &ctx, true);
-        let (key, _sink) = capture(&route, "matched-watch", 256);
+        let (key, mut sink) = capture(&route, "matched-watch", 256);
         let response = watch(
             &route,
             &ctx,
@@ -326,12 +339,13 @@ mod tests {
         .await;
         assert!(response.success, "{response:?}");
         assert_eq!(wire_bodies(&route, response), [MATCH_GOLDEN; 2]);
-        let (record, detail, limit) = bodies(&key, &route);
-        assert_eq!(limit, 256);
+        let (record, detail) = bodies(&key, &route, &mut sink, 256);
         assert_eq!(record["taskId"], TASK);
+        assert_eq!(record["description"], DESCRIPTION);
         assert_eq!(record["state"], "failed");
         assert_eq!(record["exitCode"], 7);
         assert_eq!(record["startedAtMs"], 1_000);
+        assert_eq!(record["finishedAtMs"], 3_000);
         assert_eq!(record["watchEnd"], "matched");
         assert_eq!(record["coverage"], "complete");
         assert_eq!(
@@ -359,7 +373,12 @@ mod tests {
             assert!(aft_tools::capture::current().unwrap().take().is_none());
         }
         display::reply(&key, false, true, Some("task_not_found"));
-        let record = sink.next_summary(DisplayKind::Record).await;
+        let (kind, record) = sink.try_next_write().expect("watch error record");
+        assert_eq!(kind, DisplayKind::Record);
+        assert!(
+            sink.try_next_write().is_none(),
+            "errors must not publish a detail"
+        );
         validate(DisplayKind::Record, &record, &route);
         assert_eq!(record["outcome"], "error");
         for field in [
@@ -378,7 +397,7 @@ mod tests {
     async fn bash_watch_running_task_reaches_its_wait_limit() {
         let (_dir, route, ctx) = fixture();
         persist_task(&route, &ctx, false);
-        let (key, _sink) = capture(&route, "timeout-watch", 256);
+        let (key, mut sink) = capture(&route, "timeout-watch", 256);
         let response = watch(
             &route,
             &ctx,
@@ -389,7 +408,7 @@ mod tests {
         )
         .await;
         assert!(response.success, "{response:?}");
-        let (record, detail, _) = bodies(&key, &route);
+        let (record, detail) = bodies(&key, &route, &mut sink, 256);
         assert_eq!(record["state"], "running");
         assert_eq!(record["watchEnd"], "wait_timeout");
         assert!(record.get("exitCode").is_none());
@@ -408,9 +427,11 @@ mod tests {
             root: route.root.as_path(),
             facts: Some(Facts::BashWatch(BashWatchFacts {
                 task_id: TASK.into(),
-                state: "completed".into(),
+                description: None,
+                state: BgTaskStatus::Completed,
                 exit_code: Some(0),
                 started_at: 1_000,
+                finished_at: Some(3_000),
                 watch_end: "finished",
                 scan_incomplete: true,
                 output_dropped: true,

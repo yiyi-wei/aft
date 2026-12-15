@@ -1,11 +1,13 @@
-use super::{BgTaskSnapshot, WaitReason, Waited, WatchJob};
+use super::{BgTaskSnapshot, BgTaskStatus, WaitReason, Waited};
 use crate::capture::{Facts, Slot};
 
 pub struct BashWatchFacts {
     pub task_id: String,
-    pub state: String,
+    pub description: Option<String>,
+    pub state: BgTaskStatus,
     pub exit_code: Option<i64>,
     pub started_at: u64,
+    pub finished_at: Option<u64>,
     pub watch_end: &'static str,
     pub scan_incomplete: bool,
     pub output_dropped: bool,
@@ -20,12 +22,8 @@ pub struct MaskedMatch {
     pub stream: Option<&'static str>,
 }
 
-pub(super) fn store(slot: &Slot, watch: &WatchJob, snapshot: &BgTaskSnapshot, waited: &mut Waited) {
-    let mut command = watch.registry.masked_watch_metadata(
-        &watch.task_id,
-        &watch.session,
-        &snapshot.info.command,
-    );
+pub(super) fn store(slot: &Slot, snapshot: &mut BgTaskSnapshot, waited: &mut Waited) {
+    let mut command = snapshot.display_command.take();
     // Measure the masked text, not the withheld input. Escaping and other
     // detail members are budgeted by the body builder.
     let command_omitted = command
@@ -41,11 +39,14 @@ pub(super) fn store(slot: &Slot, watch: &WatchJob, snapshot: &BgTaskSnapshot, wa
             stream: *stream,
         },
     );
+    let terminal = snapshot.info.status.is_terminal();
     slot.store(Facts::BashWatch(BashWatchFacts {
         task_id: snapshot.info.task_id.clone(),
-        state: super::status_name(&snapshot.info.status),
-        exit_code: snapshot.exit_code,
+        description: snapshot.description.take(),
+        state: snapshot.info.status.clone(),
+        exit_code: snapshot.exit_code.filter(|_| terminal),
         started_at: snapshot.info.started_at,
+        finished_at: snapshot.finished_at.filter(|_| terminal),
         watch_end: match waited.reason {
             WaitReason::Matched => "matched",
             WaitReason::Exited => "finished",
