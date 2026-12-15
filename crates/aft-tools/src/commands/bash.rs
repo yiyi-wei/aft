@@ -502,29 +502,50 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
             .iter()
             .find(|grant| grant.starts_with("esc_"));
         if params.escape_sandbox.is_some() && (no_responder || escape_grant.is_none()) {
+            let check_arguments = escape_grant.is_none() && !req.worker_session();
+            let scanner_required = no_responder
+                || params.permissions_requested
+                || ctx.config().bash_permissions
+                || params.shell.is_powershell();
             // Host questions come before escape approval. A call without a
             // host responder still needs a safety scan before approval and launch.
             let scan = || {
-                scanner_permission_asks(
+                let mut asks = scanner_permission_asks(
                     &params,
                     ctx,
                     analysis_command,
                     analysis_workdir,
                     req.session(),
-                    no_responder,
+                    no_responder || check_arguments,
                     None,
                     crate::agent_child_env::bash_launch_locale_is_safe(None),
                     may_use_cdpath,
-                )
-            };
-            let mut asks = if no_responder {
-                let (asks, omitted) = crate::bash_permissions::scan::capture_omitted_targets(scan);
-                if let Err(response) = ctx.check_shell_escape_targets(&req.id, &asks, &omitted) {
-                    return response;
+                );
+                // A scan run only to collect arguments must not introduce
+                // ordinary shell asks on a route with those asks disabled.
+                if !scanner_required {
+                    asks.clear();
                 }
                 asks
+            };
+            let scan_for_escape = || {
+                if no_responder {
+                    let (asks, omitted) =
+                        crate::bash_permissions::scan::capture_omitted_targets(scan);
+                    ctx.check_shell_escape_targets(&req.id, &asks, &omitted)?;
+                    Ok(asks)
+                } else {
+                    Ok(scan())
+                }
+            };
+            let (asks, argument_targets) = if check_arguments {
+                crate::bash_permissions::scan::capture_escape_argument_targets(scan_for_escape)
             } else {
-                scan()
+                (scan_for_escape(), Vec::new())
+            };
+            let mut asks = match asks {
+                Ok(asks) => asks,
+                Err(response) => return response,
             };
             if let Err(response) =
                 ctx.filter_bash_outside_asks(&req.id, &mut asks, local_trusted_shell)
@@ -542,6 +563,11 @@ pub fn handle(req: &RawRequest, ctx: &AppContext) -> Response {
                     &params.command,
                     asks,
                 );
+            }
+            if let Err(response) =
+                ctx.check_shell_escape_argument_targets(&req.id, &argument_targets)
+            {
+                return response;
             }
         }
         let mut overrides = params.env.clone();
