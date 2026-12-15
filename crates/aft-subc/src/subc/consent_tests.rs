@@ -420,7 +420,7 @@ mod program_approvals {
             .enumerate()
             {
                 let corr = 9080 + index as u64;
-                let arguments = json!({"filePath":path, "startLine":start, "endLine":start});
+                let arguments = json!({"path":path, "startLine":start, "endLine":start});
                 let call_key = format!("program-{corr}");
                 let key = tool_provider::LedgerEdge::key(&run, &call_key);
                 let mut call = ToolCallRequest::new("read", arguments.clone());
