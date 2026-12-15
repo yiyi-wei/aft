@@ -415,7 +415,8 @@ mod program_approvals {
                 .unwrap()
                 .clone();
             let edit_dispatch = |request: RawRequest, ctx: &AppContext| {
-                crate::commands::edit_match::handle_edit_match(&request, ctx)
+                assert_eq!(request.command, "batch");
+                crate::commands::batch::handle_batch(&request, ctx)
             };
 
             for (index, (tool, arguments, dispatch, pin, expected_reason)) in [
@@ -428,7 +429,7 @@ mod program_approvals {
                 ),
                 (
                     "edit",
-                    json!({"path":path,"edits":[{"oldText":"unheld","newText":"edited"}]}),
+                    json!({"path":path,"edits":[{"oldString":"unheld","newString":"edited"}]}),
                     edit_dispatch as DispatchFn,
                     edit_pin,
                     "access_declined",
@@ -457,7 +458,13 @@ mod program_approvals {
                     RoutedTestSink::capture(&key, &run, &call)
                 };
                 let mut replies = f.send_tool(&run, tool, arguments, corr, dispatch).await;
-                held(&mut replies).await;
+                let reply = tokio::time::timeout(Duration::from_secs(10), replies.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let body: Value = serde_json::from_slice(&reply.body).unwrap();
+                assert_eq!(reply.header.ty, FrameType::Response, "{tool}: {body}");
+                assert_eq!(body["held"]["reason"], "consent", "{tool}: {body}");
                 let record = display.next_summary(DisplayKind::Record).await;
                 assert_eq!(record["outcome"], "held");
                 assert_eq!(record["reason"], "consent");
